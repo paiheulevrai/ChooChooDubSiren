@@ -1,0 +1,8 @@
+Audio decoding uses dr_wav, dr_mp3 and dr_flac by David Reid.
+The source headers in src/third_party offer the Unlicense (Public Domain)
+and MIT No Attribution alternatives. This project uses the Unlicense option.
+
+dr_mp3 is based on minimp3 by lieff; see src/third_party/dr_mp3.h for its
+upstream notices and license terms.
+
+Upstream: https://github.com/mackron/dr_libs

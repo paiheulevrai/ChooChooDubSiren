@@ -23,13 +23,14 @@ static void press(App& app, int button, unsigned source = 1) {
 }
 
 int main(int argc, char** argv) {
-  assert(argc == 2);
+  assert(argc >= 2);
   const std::string folder = std::string(argv[1]) + "/";
   std::filesystem::create_directories(std::filesystem::u8path(folder));
   SDL_SetMainReady();
   assert(SDL_Init(SDL_INIT_AUDIO) == 0);
   App app;
   app.folder = folder;
+  app.sampleDirectory = "samples";
   SDL_AudioSpec desired{};
   desired.freq = 48000;
   desired.format = AUDIO_S16SYS;
@@ -39,6 +40,43 @@ int main(int argc, char** argv) {
   desired.userdata = &app;
   app.audio = SDL_OpenAudioDevice(nullptr, 0, &desired, nullptr, 0);
   assert(app.audio);
+
+  AudioBuffer decodedSample;
+  std::string decodeError;
+  assert(decodeAudioFile("samples/air-horn.wav", decodedSample, decodeError));
+  assert(decodedSample.frames() > 0 && decodedSample.stereo.size() % 2 == 0);
+  assert(!decodeAudioFile("samples/unsupported.ogg", decodedSample, decodeError));
+  assert(decodeError == "Use WAV, MP3 or FLAC");
+  for (int i = 2; i < argc; ++i) {
+    AudioBuffer formatSample;
+    assert(decodeAudioFile(argv[i], formatSample, decodeError));
+    assert(formatSample.frames() > 0);
+  }
+  openPicker(app, 1, 0);
+  assert(app.pickerOpen && app.pickerFiles.size() == 10);
+  app.pickerOpen = false;
+  app.track = std::make_shared<AudioBuffer>();
+  app.track->stereo = {8192, -8192, 16384, -16384};
+  app.trackPosition = 0;
+  app.trackVolume = 0.5f;
+  app.trackPlaying.store(true);
+  int16_t mixed[6]{};
+  audioCallback(&app, reinterpret_cast<Uint8*>(mixed), sizeof(mixed));
+  assert(mixed[0] == 4096 && mixed[1] == -4096);
+  assert(mixed[2] == 8192 && mixed[3] == -8192);
+  assert(mixed[4] == 0 && mixed[5] == 0 && !app.trackPlaying.load());
+  app.pads[0] = std::make_shared<AudioBuffer>();
+  app.pads[0]->stereo = {4096, 4096};
+  app.padPositions[0] = 1;
+  app.page = 2;
+  app.selection = 3;
+  press(app, SDL_CONTROLLER_BUTTON_A);
+  assert(app.padPositions[0] == 0);
+  int16_t padOutput[2]{};
+  audioCallback(&app, reinterpret_cast<Uint8*>(padOutput), sizeof(padOutput));
+  assert(padOutput[0] == 4096 && padOutput[1] == 4096 && app.padPositions[0] == 1);
+  app.page = 0;
+  app.selection = 3;
 
   std::vector<std::array<int16_t, 1024>> factoryAudio;
   for (int i = 0; i < 4; ++i) {
@@ -312,41 +350,44 @@ int main(int argc, char** argv) {
   press(app, SDL_CONTROLLER_BUTTON_BACK);
   assert(app.assignMode && app.page == 1);
   press(app, SDL_CONTROLLER_BUTTON_BACK);
-  assert(app.page == 0 && app.selection == 6 && app.selectedInstrument == 3);
+  assert(app.page == 2 && app.selection == 0 && app.selectedInstrument == 3);
 
   action(app, SDL_CONTROLLER_BUTTON_BACK, true, 1);
   action(app, SDL_CONTROLLER_BUTTON_BACK, true, 2);
   action(app, SDL_CONTROLLER_BUTTON_BACK, false, 1);
-  assert(app.page == 0);
+  assert(app.page == 2);
   action(app, SDL_CONTROLLER_BUTTON_BACK, false, 2);
-  assert(app.page == 1);
+  assert(app.page == 0);
   app.selection = 14;
   app.preset = 4;
   action(app, SDL_CONTROLLER_BUTTON_BACK, true, 1);
   action(app, SDL_CONTROLLER_BUTTON_A, true, 1);
   action(app, SDL_CONTROLLER_BUTTON_BACK, false, 1);
   action(app, SDL_CONTROLLER_BUTTON_A, false, 1);
-  assert(app.page == 1 && app.status == "PRESET SAVED");
+  assert(app.page == 0 && app.status == "PRESET SAVED");
   action(app, SDL_CONTROLLER_BUTTON_A, true, 1);
   action(app, SDL_CONTROLLER_BUTTON_BACK, true, 1);
   action(app, SDL_CONTROLLER_BUTTON_BACK, false, 1);
   action(app, SDL_CONTROLLER_BUTTON_A, false, 1);
-  assert(app.page == 1 && app.status == "PRESET SAVED");
+  assert(app.page == 0 && app.status == "PRESET SAVED");
   action(app, SDL_CONTROLLER_BUTTON_BACK, true, 1);
   press(app, SDL_CONTROLLER_BUTTON_START);
   action(app, SDL_CONTROLLER_BUTTON_BACK, false, 1);
-  assert(app.page == 1 && !app.running);
+  assert(app.page == 0 && !app.running);
   app.running = true;
   app.assignMode = true;
   action(app, SDL_CONTROLLER_BUTTON_BACK, true, 1);
   press(app, SDL_CONTROLLER_BUTTON_B);
   action(app, SDL_CONTROLLER_BUTTON_BACK, false, 1);
-  assert(app.assignMode && app.page == 1 && app.status == "PANIC: AUDIO STOPPED");
+  assert(app.assignMode && app.page == 0 && app.status == "PANIC: AUDIO STOPPED");
   app.assignMode = false;
+  press(app, SDL_CONTROLLER_BUTTON_BACK);
+  assert(!app.assignMode && app.page == 1);
   press(app, SDL_CONTROLLER_BUTTON_BACK);
   assert(app.assignMode && app.page == 1);
   press(app, SDL_CONTROLLER_BUTTON_BACK);
-  assert(app.page == 0 && app.selection == 6);
+  assert(app.page == 2 && app.selection == 0);
+  selectScreen(app, 1);
 
   app.preset = 4;
   const Sound beforeSave = app.patch;
@@ -508,6 +549,9 @@ int main(int argc, char** argv) {
   assert(touch.axisInvert[0]);
   pointerDown(touch, false, 1, 20, 30, 45);
   pointerUp(touch, false, 1, 20);
+  assert(!touch.assignMode && touch.page == 2);
+  pointerDown(touch, false, 1, 24, 30, 45);
+  pointerUp(touch, false, 1, 24);
   assert(!touch.assignMode && touch.page == 0);
   pointerDown(touch, false, 1, 21, 50, 90);
   pointerDown(touch, false, 2, 21, 200, 90);
@@ -528,7 +572,7 @@ int main(int argc, char** argv) {
   assert(mobile.page == 1 && !mobile.assignMode && mobile.selection == 9);
   pointerDown(mobile, false, 3, 2, 100, 420);
   assert(mobile.activeTrigger == 1);
-  tap(3, 360, 46);
+  tap(3, 240, 46);
   assert(mobile.assignMode && mobile.activeTrigger == 1);
   pointerUp(mobile, false, 3, 2);
   assert(!mobile.gateSources);
@@ -570,7 +614,7 @@ int main(int argc, char** argv) {
   assert(largePad.x + largePad.w <= mobile.logicalWidth - 20);
   pointerDown(mobile, false, 4, 1, largePad.x + largePad.w / 2, largePad.y + largePad.h / 2);
   assert(mobile.activeTrigger == 3 && mobile.selectedInstrument == 3);
-  tap(14, 360, 46);
+  tap(14, 240, 46);
   assert(mobile.assignMode && mobile.activeTrigger == 3);
   pointerUp(mobile, false, 4, 1);
   assert(!mobile.gateSources);

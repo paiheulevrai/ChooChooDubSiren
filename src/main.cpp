@@ -4,27 +4,36 @@
 #include <SDL2/SDL.h>
 
 #include "siren.h"
+#include "media_audio.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <filesystem>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <commdlg.h>
 #else
 #include <cerrno>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
+#ifdef __ANDROID__
+#include <jni.h>
+#include <SDL2/SDL_system.h>
 #endif
 
 extern const uint8_t fonts16x24[9][95 * 48];
@@ -32,6 +41,9 @@ extern const uint8_t fonts16x24[9][95 * 48];
 namespace {
 constexpr int width = 640, height = 480;
 constexpr int parameterCount = 18, axisCount = 4, triggerCount = 4;
+#ifdef __ANDROID__
+constexpr int androidAudioSelected = 1, androidAudioError = 2;
+#endif
 constexpr int leftTrigger = SDL_CONTROLLER_BUTTON_MAX;
 constexpr int rightTrigger = SDL_CONTROLLER_BUTTON_MAX + 1;
 const char* waves[] = {"SINE", "TRIANGLE", "SQUARE", "SAW UP", "SAW DOWN", "PULSE", "LOFI TRI"};
@@ -44,6 +56,12 @@ const char* fontNames[] = {"DEFAULT", "CONSOLE", "ELEKTRON", "IBM VGA", "CAMCORD
                            "PSGCAPITAL", "C64", "SEGMENT", "ROBOTO"};
 constexpr int fontCount = sizeof(fontNames) / sizeof(fontNames[0]);
 int renderedFont = 0;
+const char* bundledSamples[] = {
+  "air-horn.wav", "chiptune-bling.wav", "kick-scratch.wav", "tom-dub.wav",
+  "cc0-cricket-chirp.wav", "cc0-deep-boom.wav", "cc0-gong-hit.wav",
+  "cc0-group-ooh.wav", "cc0-vinyl-scratch.wav", "cc0-metal-clang.wav"
+};
+constexpr int bundledSampleCount = sizeof(bundledSamples) / sizeof(bundledSamples[0]);
 
 struct Instrument {
   float pitch = 600.0f, rate = 4.0f, depth = 1.0f;
@@ -100,6 +118,23 @@ struct App {
   SDL_Window* window = nullptr;
   SDL_Renderer* renderer = nullptr;
   std::string folder;
+  std::string sampleDirectory;
+  std::string trackPath;
+  std::string trackName = "NO TRACK LOADED";
+  std::string mediaError;
+  std::shared_ptr<AudioBuffer> track;
+  std::array<std::shared_ptr<AudioBuffer>, 4> pads{};
+  std::array<std::string, 4> padNames{};
+  std::array<uint64_t, 4> padPositions{};
+  std::vector<std::string> pickerFiles;
+  std::atomic<bool> trackPlaying{false};
+  uint64_t trackPosition = 0;
+  float trackVolume = 0.8f;
+  bool pickerOpen = false;
+  int pickerTarget = 0;
+  int pickerPad = 0;
+  int pickerIndex = 0;
+  int pickerOffset = 0;
   std::string status = "READY";
   std::array<int, axisCount> assignments{{1, 2, 3, 0}};
   std::array<int, axisCount> axisRate{{100, 100, 100, 100}};
@@ -143,7 +178,31 @@ struct App {
 void audioCallback(void* user, Uint8* stream, int length) {
   App& app = *static_cast<App*>(user);
   app.siren.render(reinterpret_cast<int16_t*>(stream), static_cast<std::size_t>(length) / 4);
-  const auto* samples = reinterpret_cast<const int16_t*>(stream);
+  auto* samples = reinterpret_cast<int16_t*>(stream);
+  const int frames = length / 4;
+  for (int frame = 0; frame < frames; ++frame) {
+    float left = samples[frame * 2] / 32768.0f;
+    float right = samples[frame * 2 + 1] / 32768.0f;
+    if (app.track && app.trackPlaying.load(std::memory_order_relaxed)) {
+      if (app.trackPosition < app.track->frames()) {
+        left += app.track->stereo[app.trackPosition * 2] / 32768.0f * app.trackVolume;
+        right += app.track->stereo[app.trackPosition * 2 + 1] / 32768.0f * app.trackVolume;
+        ++app.trackPosition;
+      } else {
+        app.trackPlaying.store(false, std::memory_order_relaxed);
+      }
+    }
+    for (int pad = 0; pad < 4; ++pad) {
+      const auto& clip = app.pads[pad];
+      if (clip && app.padPositions[pad] < clip->frames()) {
+        left += clip->stereo[app.padPositions[pad] * 2] / 32768.0f;
+        right += clip->stereo[app.padPositions[pad] * 2 + 1] / 32768.0f;
+        ++app.padPositions[pad];
+      }
+    }
+    samples[frame * 2] = static_cast<int16_t>(std::lrint(std::clamp(left, -1.0f, 1.0f) * 32767.0f));
+    samples[frame * 2 + 1] = static_cast<int16_t>(std::lrint(std::clamp(right, -1.0f, 1.0f) * 32767.0f));
+  }
   int peak = 0;
   for (int i = 0; i < length / 2; ++i)
     peak = std::max(peak, std::abs(static_cast<int>(samples[i])));
@@ -205,8 +264,230 @@ void panic(App& app) {
   app.triggerBlocked = app.triggerHeld != 0;
   SDL_LockAudioDevice(app.audio);
   app.siren.panic();
+  app.trackPlaying.store(false, std::memory_order_relaxed);
+  app.trackPosition = app.track ? app.track->frames() : 0;
+  for (int i = 0; i < 4; ++i)
+    if (app.pads[i]) app.padPositions[i] = app.pads[i]->frames();
   SDL_UnlockAudioDevice(app.audio);
   app.status = "PANIC: AUDIO STOPPED";
+}
+
+bool audioExtension(const std::filesystem::path& path) {
+  std::string extension = path.extension().string();
+  std::transform(extension.begin(), extension.end(), extension.begin(),
+                 [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+  return extension == ".wav" || extension == ".mp3" || extension == ".flac";
+}
+
+void refreshPicker(App& app) {
+  app.pickerFiles.clear();
+  std::error_code error;
+  for (std::filesystem::directory_iterator it(std::filesystem::u8path(app.sampleDirectory), error), end;
+       !error && it != end; it.increment(error)) {
+    std::error_code entryError;
+    if (it->is_regular_file(entryError) && !entryError && audioExtension(it->path()))
+      app.pickerFiles.push_back(it->path().u8string());
+  }
+  std::sort(app.pickerFiles.begin(), app.pickerFiles.end());
+  app.pickerIndex = app.pickerOffset = 0;
+  if (error) app.status = "CANNOT READ SAMPLES FOLDER";
+}
+
+void openPicker(App& app, int target, int pad = 0) {
+  refreshPicker(app);
+  if (app.pickerFiles.empty()) {
+    app.status = "NO AUDIO FILES IN SAMPLES";
+    return;
+  }
+  app.pickerTarget = target;
+  app.pickerPad = pad;
+  app.pickerOpen = true;
+}
+
+void loadTrack(App& app, const std::string& path) {
+  AudioBuffer decoded;
+  std::string error;
+  if (!decodeAudioFile(path, decoded, error)) {
+    app.status = error;
+    return;
+  }
+  const std::string name = std::filesystem::u8path(path).filename().u8string();
+  SDL_LockAudioDevice(app.audio);
+  app.track = std::make_shared<AudioBuffer>(std::move(decoded));
+  app.trackPosition = 0;
+  app.trackPlaying.store(false, std::memory_order_relaxed);
+  SDL_UnlockAudioDevice(app.audio);
+  app.trackPath = path;
+  app.trackName = name;
+  app.status = "TRACK READY";
+}
+
+bool loadPad(App& app, int pad, const std::string& path) {
+  AudioBuffer decoded;
+  std::string error;
+  if (!decodeAudioFile(path, decoded, error)) {
+    app.status = error;
+    return false;
+  }
+  const std::string name = std::filesystem::u8path(path).filename().u8string();
+  SDL_LockAudioDevice(app.audio);
+  app.pads[pad] = std::make_shared<AudioBuffer>(std::move(decoded));
+  app.padPositions[pad] = app.pads[pad]->frames();
+  SDL_UnlockAudioDevice(app.audio);
+  app.padNames[pad] = name;
+  app.status = "PAD " + std::to_string(pad + 1) + " LOADED";
+  return true;
+}
+
+void choosePickerFile(App& app) {
+  if (app.pickerIndex < 0 || app.pickerIndex >= static_cast<int>(app.pickerFiles.size())) return;
+  const std::string path = app.pickerFiles[app.pickerIndex];
+  app.pickerOpen = false;
+  if (app.pickerTarget == 0) loadTrack(app, path);
+  else loadPad(app, app.pickerPad, path);
+}
+
+void playPad(App& app, int pad) {
+  if (!app.pads[pad]) { app.status = "PICK A SAMPLE FIRST"; return; }
+  SDL_LockAudioDevice(app.audio);
+  app.padPositions[pad] = 0;
+  SDL_UnlockAudioDevice(app.audio);
+}
+
+void toggleTrack(App& app) {
+  if (!app.track) { app.status = "OPEN A TRACK FIRST"; return; }
+  SDL_LockAudioDevice(app.audio);
+  if (app.trackPlaying.load(std::memory_order_relaxed)) {
+    app.trackPlaying.store(false, std::memory_order_relaxed);
+    app.status = "TRACK PAUSED";
+  } else {
+    if (app.trackPosition >= app.track->frames()) app.trackPosition = 0;
+    app.trackPlaying.store(true, std::memory_order_relaxed);
+    app.status = "TRACK PLAYING";
+  }
+  SDL_UnlockAudioDevice(app.audio);
+}
+
+void stopTrack(App& app) {
+  SDL_LockAudioDevice(app.audio);
+  app.trackPlaying.store(false, std::memory_order_relaxed);
+  app.trackPosition = 0;
+  SDL_UnlockAudioDevice(app.audio);
+  app.status = "TRACK STOPPED";
+}
+
+void openTrackPicker(App& app) {
+#ifdef _WIN32
+  std::array<wchar_t, 32768> selected{};
+  const std::filesystem::path initial = std::filesystem::u8path(app.sampleDirectory);
+  const wchar_t filter[] = L"Audio files (*.wav;*.mp3;*.flac)\0*.wav;*.mp3;*.flac\0WAV (*.wav)\0*.wav\0MP3 (*.mp3)\0*.mp3\0FLAC (*.flac)\0*.flac\0All files (*.*)\0*.*\0\0";
+  OPENFILENAMEW dialog{};
+  dialog.lStructSize = sizeof(dialog);
+  dialog.lpstrFilter = filter;
+  dialog.lpstrFile = selected.data();
+  dialog.nMaxFile = static_cast<DWORD>(selected.size());
+  dialog.lpstrInitialDir = initial.c_str();
+  dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
+  if (GetOpenFileNameW(&dialog)) loadTrack(app, std::filesystem::path(selected.data()).u8string());
+  else if (CommDlgExtendedError()) app.status = "FILE PICKER ERROR";
+#elif defined(__ANDROID__)
+  JNIEnv* env = static_cast<JNIEnv*>(SDL_AndroidGetJNIEnv());
+  jobject activity = static_cast<jobject>(SDL_AndroidGetActivity());
+  if (!env || !activity) { app.status = "ANDROID PICKER UNAVAILABLE"; return; }
+  jclass activityClass = env->GetObjectClass(activity);
+  jmethodID openPicker = env->GetMethodID(activityClass, "openAudioPicker", "()V");
+  if (openPicker) env->CallVoidMethod(activity, openPicker);
+  if (!openPicker || env->ExceptionCheck()) {
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    app.status = "ANDROID PICKER FAILED";
+  }
+  env->DeleteLocalRef(activityClass);
+  env->DeleteLocalRef(activity);
+#else
+  openPicker(app, 0);
+#endif
+}
+
+#ifdef __ANDROID__
+void pushAndroidPickerEvent(int code, JNIEnv* env, jstring value) {
+  const char* text = env->GetStringUTFChars(value, nullptr);
+  if (!text) return;
+  std::string* payload = new (std::nothrow) std::string(text);
+  env->ReleaseStringUTFChars(value, text);
+  if (!payload) return;
+  SDL_Event event{};
+  event.type = SDL_USEREVENT;
+  event.user.code = code;
+  event.user.data1 = payload;
+  if (SDL_PushEvent(&event) != 1) delete payload;
+}
+#endif
+
+#ifdef __ANDROID__
+bool copyAndroidSample(const std::string& filename, const std::string& destination) {
+  const std::string assetPath = "samples/" + filename;
+  SDL_RWops* source = SDL_RWFromFile(assetPath.c_str(), "rb");
+  if (!source) return false;
+  SDL_RWops* target = SDL_RWFromFile(destination.c_str(), "wb");
+  if (!target) { SDL_RWclose(source); return false; }
+  const Sint64 expected = SDL_RWsize(source);
+  std::array<Uint8, 8192> bytes{};
+  bool ok = true;
+  Sint64 total = 0;
+  for (;;) {
+    const std::size_t count = SDL_RWread(source, bytes.data(), 1, bytes.size());
+    if (!count) break;
+    if (SDL_RWwrite(target, bytes.data(), 1, count) != count) { ok = false; break; }
+    total += static_cast<Sint64>(count);
+  }
+  if (SDL_RWclose(source) != 0) ok = false;
+  if (SDL_RWclose(target) != 0) ok = false;
+  if (expected >= 0 && total != expected) ok = false;
+  return ok;
+}
+#endif
+
+void initializeMedia(App& app) {
+#ifdef __ANDROID__
+  app.sampleDirectory = (std::filesystem::u8path(app.folder) / "samples").u8string();
+  std::error_code error;
+  std::filesystem::create_directories(std::filesystem::u8path(app.sampleDirectory), error);
+  if (error) { app.status = "CANNOT CREATE SAMPLES FOLDER"; return; }
+  for (int i = 0; i < bundledSampleCount; ++i) {
+    const auto target = std::filesystem::u8path(app.sampleDirectory) / bundledSamples[i];
+    if (!std::filesystem::exists(target, error) && !copyAndroidSample(bundledSamples[i], target.u8string())) {
+      app.status = "CANNOT INSTALL SAMPLE ASSETS";
+      return;
+    }
+  }
+#else
+  char* basePath = SDL_GetBasePath();
+  if (!basePath) { app.status = "CANNOT FIND APP FOLDER"; return; }
+  app.sampleDirectory = (std::filesystem::u8path(basePath) / "samples").u8string();
+  SDL_free(basePath);
+  std::error_code error;
+  if (!std::filesystem::is_directory(std::filesystem::u8path(app.sampleDirectory), error)) {
+    app.sampleDirectory = (std::filesystem::current_path(error) / "samples").u8string();
+  }
+#endif
+  refreshPicker(app);
+  const char* defaults[] = {"air-horn.wav", "kick-scratch.wav", "tom-dub.wav", "chiptune-bling.wav"};
+  bool allPadsLoaded = true;
+  bool loadFailed = false;
+  for (int pad = 0; pad < 4; ++pad) {
+    const std::string path = (std::filesystem::u8path(app.sampleDirectory) / defaults[pad]).u8string();
+    std::error_code fileError;
+    if (std::filesystem::is_regular_file(std::filesystem::u8path(path), fileError))
+      loadFailed = !loadPad(app, pad, path) || loadFailed;
+    else {
+      allPadsLoaded = false;
+      if (app.status == "READY") app.status = "SAMPLES MISSING";
+    }
+  }
+  const bool ready = app.pickerFiles.size() >= 10 && allPadsLoaded &&
+      std::all_of(app.pads.begin(), app.pads.end(), [](const auto& pad) { return !!pad; });
+  if (ready) app.status = "SAMPLES READY";
+  else if (!loadFailed) app.status = "SAMPLES MISSING";
 }
 
 #ifndef _WIN32
@@ -671,16 +952,17 @@ void draw(App& app) {
   text(r, 24, 12, "CHOOCHOO DUB SIREN", p.label.r > 128 ? p.label : SDL_Color{230, 230, 220, 255});
   const SDL_Color headerAccent = rastaGold;
   if (app.touchUi) {
-    const char* names[] = {"INST", "COMMON", "STICKS"};
-    const int active = app.assignMode ? 2 : app.page;
-    for (int i = 0; i < 3; ++i) {
-      const int x = 20 + i * 158;
-      panel(r, x, 35, 150, 28, i == active, p);
-      centeredText(r, x + 75, 38, names[i], p.label);
+    const char* names[] = {"INST", "COMMON", "STICKS", "MEDIA"};
+    const int active = app.assignMode ? 2 : (app.page == 2 ? 3 : app.page);
+    for (int i = 0; i < 4; ++i) {
+      const int x = 20 + i * 96;
+      panel(r, x, 35, 92, 28, i == active, p);
+      centeredText(r, x + 46, 38, names[i], p.label);
     }
     text(r, 510, 37, std::string("PART ") + triggerNames[app.selectedInstrument], headerAccent);
   } else {
-    text(r, 24, 37, app.assignMode ? "03 STICKS" : (app.page == 0 ? "01 INSTRUMENT" : "02 COMMON"),
+    text(r, 24, 37, app.assignMode ? "03 STICKS" :
+         (app.page == 0 ? "01 INSTRUMENT" : (app.page == 1 ? "02 COMMON" : "03 MEDIA")),
          headerAccent);
     text(r, 408, 37, std::string("PART ") + triggerNames[app.selectedInstrument], headerAccent);
   }
@@ -738,7 +1020,7 @@ void draw(App& app) {
     panel(r, 422, 290, 195, 64, app.selection == 8, p);
     text(r, 432, 295, "RETRIG", p.label);
     text(r, 432, 323, value(app, 8), p.accent);
-  } else {
+  } else if (app.page == 1) {
     panel(r, 20, 78, 146, 205, app.selection == 9, p);
     centeredText(r, 93, 91, "MASTER", p.label);
     centeredText(r, 93, 115, "VOLUME", p.label);
@@ -772,6 +1054,32 @@ void draw(App& app) {
     panel(r, 422, 290, 195, 64, app.selection == 17, p);
     text(r, 432, 295, "FONT", p.label);
     text(r, 432, 323, value(app, 17), p.accent);
+  } else {
+    panel(r, 20, 78, 600, 104, false, p);
+    text(r, 32, 85, "TRACK PLAYER", p.label);
+    text(r, 32, 108, app.trackName.substr(0, 62), p.accent);
+    panel(r, 20, 130, 185, 42, app.selection == 0, p);
+    centeredText(r, 112, 137, "OPEN TRACK", p.label);
+    panel(r, 217, 130, 185, 42, app.selection == 1, p);
+    centeredText(r, 309, 137,
+                 app.trackPlaying.load(std::memory_order_relaxed) ? "PAUSE" : "PLAY", p.label);
+    panel(r, 414, 130, 185, 42, app.selection == 2, p);
+    centeredText(r, 506, 137, "STOP", p.label);
+    text(r, 26, 188, "TRACK VOL", p.label);
+    rect(r, 131, 190, 466, 16, p.muted);
+    rect(r, 131, 190, static_cast<int>(466 * app.trackVolume), 16, p.accent);
+    panel(r, 20, 222, 600, 126, false, p);
+    centeredText(r, 320, 224, "SAMPLE PADS - TAP PAD TO PLAY", p.label);
+    for (int i = 0; i < 4; ++i) {
+      const int x = 23 + i * 150;
+      panel(r, x, 246, 145, 98, app.selection == 3 + i, p);
+      centeredText(r, x + 72, 250, ("PAD " + std::to_string(i + 1)).c_str(), p.label);
+      centeredText(r, x + 72, 275, app.padNames[i].empty() ? "NO SAMPLE" :
+                   app.padNames[i].substr(0, 16).c_str(), p.accent);
+      panel(r, x + 7, 310, 131, 28, false, p);
+      centeredText(r, x + 72, 313, "PICK", p.label);
+    }
+    centeredText(r, 320, 350, "ARROWS SELECT  A PLAY  X PICK  OPEN TRACK: S", p.label);
   }
 
   if (app.touchUi && app.logicalWidth >= 800) {
@@ -789,6 +1097,20 @@ void draw(App& app) {
   }
 
   text(r, 24, 359, app.status, p.accent);
+  if (app.pickerOpen) {
+    rect(r, 70, 76, 500, 280, p.edge);
+    rect(r, 74, 80, 492, 272, p.inset);
+    centeredText(r, 320, 84, app.pickerTarget == 0 ? "SELECT TRACK" : "SELECT SAMPLE", p.label);
+    const int visible = std::min(10, static_cast<int>(app.pickerFiles.size()));
+    for (int row = 0; row < visible; ++row) {
+      const int index = app.pickerOffset + row;
+      if (index >= static_cast<int>(app.pickerFiles.size())) break;
+      panel(r, 84, 104 + row * 22, 472, 20, index == app.pickerIndex, p);
+      const std::string name = std::filesystem::u8path(app.pickerFiles[index]).filename().u8string();
+      text(r, 94, 105 + row * 22, name.substr(0, 54), p.accent);
+    }
+    centeredText(r, 320, 336, "UP/DOWN SELECT  A LOAD  B CANCEL", p.label);
+  }
   if (app.touchUi) {
     for (int i = 0; i < triggerCount; ++i) {
       const int x = 20 + i * 70;
@@ -845,8 +1167,9 @@ void selectScreen(App& app, int screen) {
     app.assignMode = true;
   } else {
     app.assignMode = false;
-    app.page = screen;
-    app.selection = screen == 0 ? 3 + app.selectedInstrument : 9;
+    app.page = screen == 3 ? 2 : screen;
+    app.selection = app.page == 0 ? 3 + app.selectedInstrument :
+                    (app.page == 2 ? 0 : 9);
   }
 }
 
@@ -879,7 +1202,7 @@ void action(App& app, int button, bool down, unsigned source) {
                        app.heldButtons[SDL_CONTROLLER_BUTTON_START];
       if (app.heldButtons[SDL_CONTROLLER_BUTTON_A]) app.editWithSelect = true;
     } else if (!app.selectUsed) {
-      selectScreen(app, app.assignMode ? 0 : (app.page == 0 ? 1 : 2));
+      selectScreen(app, app.assignMode ? 3 : (app.page == 0 ? 1 : (app.page == 1 ? 2 : 0)));
     }
     return;
   }
@@ -894,11 +1217,19 @@ void action(App& app, int button, bool down, unsigned source) {
       return;
     }
     if (app.editUsed) return;
-    if (app.assignMode) {
+    if (app.pickerOpen) {
+      choosePickerFile(app);
+    } else if (app.assignMode) {
       if (app.selectedAxisField == 2) adjustAxis(app, app.selectedAxis, 2, 1);
     }
     else if (app.page == 1 && app.selection == 11)
       tapTempo(app, SDL_GetTicks());
+    else if (app.page == 2) {
+      if (app.selection == 0) openTrackPicker(app);
+      else if (app.selection == 1) toggleTrack(app);
+      else if (app.selection == 2) stopTrack(app);
+      else if (app.selection >= 3 && app.selection <= 6) playPad(app, app.selection - 3);
+    }
     else if (app.selection == 14) {
       if (!app.editWithSelect && !app.selectSources) recall(app);
       else saveSelectedPreset(app);
@@ -908,7 +1239,8 @@ void action(App& app, int button, bool down, unsigned source) {
   }
   if (!down) return;
   if (button == SDL_CONTROLLER_BUTTON_B) {
-    if (app.assignMode && !app.selectSources) app.assignMode = false;
+    if (app.pickerOpen) app.pickerOpen = false;
+    else if (app.assignMode && !app.selectSources) app.assignMode = false;
     else panic(app);
     return;
   }
@@ -921,6 +1253,21 @@ void action(App& app, int button, bool down, unsigned source) {
                          button == SDL_CONTROLLER_BUTTON_DPAD_DOWN ||
                          button == SDL_CONTROLLER_BUTTON_DPAD_LEFT ||
                          button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT;
+  if (app.pickerOpen && direction) {
+    const int delta = button == SDL_CONTROLLER_BUTTON_DPAD_UP ||
+                      button == SDL_CONTROLLER_BUTTON_DPAD_LEFT ? -1 : 1;
+    app.pickerIndex = std::clamp(app.pickerIndex + delta, 0,
+                                 static_cast<int>(app.pickerFiles.size()) - 1);
+    if (app.pickerIndex < app.pickerOffset) app.pickerOffset = app.pickerIndex;
+    if (app.pickerIndex >= app.pickerOffset + 10) app.pickerOffset = app.pickerIndex - 9;
+    return;
+  }
+  if (app.page == 2 && direction) {
+    const int delta = button == SDL_CONTROLLER_BUTTON_DPAD_UP ||
+                      button == SDL_CONTROLLER_BUTTON_DPAD_LEFT ? -1 : 1;
+    app.selection = std::clamp(app.selection + delta, 0, 6);
+    return;
+  }
   if (app.assignMode) {
     if (direction && app.heldButtons[SDL_CONTROLLER_BUTTON_A]) {
       const int step = button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT ||
@@ -947,7 +1294,12 @@ void action(App& app, int button, bool down, unsigned source) {
     return;
   }
   switch (button) {
-    case SDL_CONTROLLER_BUTTON_X: recall(app); break;
+    case SDL_CONTROLLER_BUTTON_X:
+      if (app.page == 2 && app.selection >= 3 && app.selection <= 6)
+        openPicker(app, 1, app.selection - 3);
+      else if (app.page == 2) openTrackPicker(app);
+      else recall(app);
+      break;
     case SDL_CONTROLLER_BUTTON_Y: saveSelectedPreset(app); break;
   }
 }
@@ -980,6 +1332,18 @@ void pointerDown(App& app, bool mouse, SDL_TouchID device, SDL_FingerID finger, 
   pointer.lastY = y;
   const unsigned source = 1u << (slot + 2);
 
+  if (app.pickerOpen) {
+    if (inside(x, y, 84, 104, 472, 220)) {
+      const int row = static_cast<int>((y - 104) / 22);
+      const int index = app.pickerOffset + row;
+      if (row >= 0 && row < 10 && index < static_cast<int>(app.pickerFiles.size())) {
+        app.pickerIndex = index;
+        choosePickerFile(app);
+      }
+    } else app.pickerOpen = false;
+    return;
+  }
+
   if (app.touchUi && app.logicalWidth >= 800) {
     for (int i = 0; i < triggerCount; ++i) {
       const SDL_Rect pad = livePadRect(app, i);
@@ -991,10 +1355,11 @@ void pointerDown(App& app, bool mouse, SDL_TouchID device, SDL_FingerID finger, 
     }
   }
 
-  if (app.touchUi && inside(x, y, 20, 35, 466, 28)) {
-    const int screen = static_cast<int>((x - 20) / 158);
-    if (screen < 3 && inside(x, y, 20 + screen * 158, 35, 150, 28) &&
-        screen != (app.assignMode ? 2 : app.page)) selectScreen(app, screen);
+  if (app.touchUi && inside(x, y, 20, 35, 382, 28)) {
+    const int screen = static_cast<int>((x - 20) / 96);
+    if (screen < 4 && inside(x, y, 20 + screen * 96, 35, 92, 28) &&
+        screen != (app.assignMode ? 2 : (app.page == 2 ? 3 : app.page)))
+      selectScreen(app, screen);
     return;
   } else if (app.touchUi && inside(x, y, 20, 389, 275, 72)) {
     const int index = static_cast<int>((x - 20) / 70);
@@ -1032,6 +1397,31 @@ void pointerDown(App& app, bool mouse, SDL_TouchID device, SDL_FingerID finger, 
         if (field == 1) { pointer.axis = i; pointer.field = field; }
         else adjustAxis(app, i, field, 1);
         return;
+      }
+    }
+  } else if (app.page == 2) {
+    if (inside(x, y, 20, 130, 185, 42)) {
+      app.selection = 0;
+      openTrackPicker(app);
+    } else if (inside(x, y, 217, 130, 185, 42)) {
+      app.selection = 1;
+      toggleTrack(app);
+    } else if (inside(x, y, 414, 130, 185, 42)) {
+      app.selection = 2;
+      stopTrack(app);
+    } else if (inside(x, y, 131, 190, 466, 16)) {
+      SDL_LockAudioDevice(app.audio);
+      app.trackVolume = std::clamp((x - 131) / 466.0f, 0.0f, 1.0f);
+      SDL_UnlockAudioDevice(app.audio);
+    } else {
+      for (int i = 0; i < 4; ++i) {
+        const int xPad = 23 + i * 150;
+        if (inside(x, y, xPad, 246, 145, 98)) {
+          app.selection = 3 + i;
+          if (y >= 310) openPicker(app, 1, i);
+          else playPad(app, i);
+          return;
+        }
       }
     }
   } else if (app.page == 0) {
@@ -1159,6 +1549,18 @@ void axes(App& app, float dt) {
 }
 }
 
+#ifdef __ANDROID__
+extern "C" JNIEXPORT void JNICALL
+Java_org_libsdl_app_SirenActivity_nativeAudioFileSelected(JNIEnv* env, jclass, jstring path) {
+  pushAndroidPickerEvent(androidAudioSelected, env, path);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_libsdl_app_SirenActivity_nativeAudioFileError(JNIEnv* env, jclass, jstring message) {
+  pushAndroidPickerEvent(androidAudioError, env, message);
+}
+#endif
+
 int main(int argc, char** argv) {
   const bool smoke = argc == 3 && std::strcmp(argv[1], "--smoke") == 0;
   SDL_SetMainReady();
@@ -1201,6 +1603,7 @@ int main(int argc, char** argv) {
       app.audio = SDL_OpenAudioDevice(nullptr, 0, &desired, &obtained, 0);
   }
   if (!app.audio) { std::fprintf(stderr, "Audio initialization failed: %s\n", SDL_GetError()); SDL_Quit(); return 1; }
+  initializeMedia(app);
   updateAudio(app);
   openController(app);
   SDL_PauseAudioDevice(app.audio, 0);
@@ -1210,6 +1613,14 @@ int main(int argc, char** argv) {
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
       if (event.type == SDL_QUIT) app.running = false;
+#ifdef __ANDROID__
+      else if (event.type == SDL_USEREVENT &&
+               (event.user.code == androidAudioSelected || event.user.code == androidAudioError)) {
+        std::unique_ptr<std::string> payload(static_cast<std::string*>(event.user.data1));
+        if (event.user.code == androidAudioSelected) loadTrack(app, *payload);
+        else app.status = *payload;
+      }
+#endif
       else if (event.type == SDL_FINGERDOWN || event.type == SDL_FINGERMOTION ||
                event.type == SDL_FINGERUP) {
         const SDL_TouchFingerEvent& finger = event.tfinger;

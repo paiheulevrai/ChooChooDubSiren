@@ -29,7 +29,7 @@ Not a high-IQ app like ChooChooTracker: it's a simple and fun, yet smooth, instr
 
 ## Explore the screens
 
-Press **Select** to cycle between the three screens. Both **Day Rastafari** and
+Press **Select** to cycle between the four screens. Both **Day Rastafari** and
 **Night Rastafari** themes use the same controls.
 
 ### 01 · Instrument
@@ -73,6 +73,16 @@ toggle **INVERT** as needed. The default mapping is LX pitch, LY LFO rate,
 RX LFO depth and RY off; LY is inverted, so pushing it up increases LFO rate.
 A dead zone helps prevent accidental adjustments.
 
+### 04 · Media
+
+Load one WAV, MP3 or FLAC track and play, pause or stop it while the siren and
+four one-shot sample pads remain available. Each pad has a picker for audio
+files in the bundled `samples` folder; add more samples there to expand the
+list. Windows uses the system file dialog for tracks, Android uses its audio
+document picker, and handheld builds browse the packaged `samples` folder.
+Audio is decoded to 48 kHz stereo in memory and tracks are limited to ten
+minutes.
+
 ## Controls
 
 | Input | Action |
@@ -87,6 +97,9 @@ A dead zone helps prevent accidental adjustments.
 | Y | Save the selected user preset |
 | Select + A on PRESET | Save the selected user preset |
 | A on TIME / tap TIME | Set the delay time by tapping tempo |
+| Media: A | Play/pause the selected track or trigger the selected pad |
+| Media: X | Open a track, or pick a sample for the selected pad |
+| Media: D-pad | Select a track control or sample pad |
 | Start | Open or close stick settings |
 | B | Panic: stop the siren and clear the delay |
 | Select + Start | Quit |
@@ -110,7 +123,7 @@ Game controllers are supported on Windows (tested: DualSense)
 
 ### Android touch controls
 
-Tap **INST**, **COMMON** or **STICKS** at the top to switch screens directly.
+Tap **INST**, **COMMON**, **STICKS** or **MEDIA** at the top to switch screens directly.
 Hold any **L1–R2** pad to play from every screen; drag knobs and stick rates
 up or down, and tap the other settings to change them. On Common, tap the
 preset arrows to select a slot or the preset name to load it. Tap FONT to
@@ -131,7 +144,7 @@ Download the appropriate archive from the
 | **PortMaster** | Copy `ChooChooDubSiren.sh` and the `choochoodubsiren` folder into your console's `ports` directory. Launch from **Ports**. |
 | **Miyoo Mini / Mini Plus with OnionOS** | Extract the MiyooPorts archive to the SD card root and launch **ChooChooDubSiren** from Ports. |
 | **NextUI** | Install the Pak contents in `Tools/tg5040/ChooChooDubSiren.pak` on the SD card. |
-| **Android** | Install `ChooChooDubSiren-Android-touch-preview.apk` on Android 8.0 or later, allowing installation from your chosen source if prompted. The app runs in landscape and supports touch. |
+| **Android** | Install `ChooChooDubSiren-Android-touch-preview.apk` on Android 8.0 or later, allowing installation from your chosen source if prompted. The app supports portrait, landscape and touch. |
 
 Compatibility and latency vary by hardware and firmware; test your own setup
 before playing live.
