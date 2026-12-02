@@ -183,6 +183,18 @@ int main(int argc, char** argv) {
   assert(sameInstrument(original, app.patch.instruments[0]));
   app.selectedInstrument = 1;
   app.page = 1;
+  app.tapCount = 0;
+  tapTempo(app, 1000);
+  assert(app.tapCount == 1 && app.status == "TAP AGAIN");
+  tapTempo(app, 1500);
+  tapTempo(app, 2000);
+  tapTempo(app, 2500);
+  assert(app.patch.echoTime == 0.5f);
+  tapTempo(app, 3000);
+  assert(app.tapCount == 4);
+  assert(app.patch.echoTime == 0.5f);
+  tapTempo(app, 5600);
+  assert(app.tapCount == 1 && app.status == "TAP TEMPO RESET");
   const float volume = app.patch.volume, time = app.patch.echoTime;
   const float pitch1 = app.patch.instruments[1].pitch;
   applyAxis(app, 0, 0.5f, 0.1f);

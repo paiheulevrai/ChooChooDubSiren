@@ -86,6 +86,7 @@ A dead zone helps prevent accidental adjustments.
 | A on PRESET or X | Load the selected preset |
 | Y | Save the selected user preset |
 | Select + A on PRESET | Save the selected user preset |
+| A on TIME / tap TIME | Set the delay time by tapping tempo |
 | Start | Open or close stick settings |
 | B | Panic: stop the siren and clear the delay |
 | Select + Start | Quit |

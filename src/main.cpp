@@ -89,7 +89,7 @@ struct Pointer {
   SDL_TouchID device = 0;
   SDL_FingerID finger = 0;
   int trigger = -1, control = -1, axis = -1, field = -1;
-  float lastY = 0.0f, remainder = 0.0f;
+  float startY = 0.0f, lastY = 0.0f, remainder = 0.0f;
 };
 
 struct App {
@@ -136,6 +136,8 @@ struct App {
   Uint32 powerPressed = 0;
   int selectedAxis = 0;
   int selectedAxisField = 0;
+  std::array<Uint32, 4> tapTimes{};
+  int tapCount = 0;
 };
 
 void audioCallback(void* user, Uint8* stream, int length) {
@@ -446,6 +448,43 @@ void recall(App& app) {
   app.patch = loaded;
   updateAudio(app);
   app.status = "PRESET LOADED";
+}
+
+void tapTempo(App& app, Uint32 now) {
+  if (app.tapCount == 0) {
+    app.tapTimes[0] = now;
+    app.tapCount = 1;
+    app.status = "TAP AGAIN";
+    return;
+  }
+  const Uint32 previous = app.tapTimes[app.tapCount - 1];
+  const Uint32 interval = now - previous;
+  if (interval < 50 || interval > 2500) {
+    app.tapTimes[0] = now;
+    app.tapCount = 1;
+    app.status = "TAP TEMPO RESET";
+    return;
+  }
+  if (app.tapCount < 4) {
+    app.tapTimes[app.tapCount++] = now;
+  } else {
+    app.tapTimes[0] = app.tapTimes[1];
+    app.tapTimes[1] = app.tapTimes[2];
+    app.tapTimes[2] = app.tapTimes[3];
+    app.tapTimes[3] = now;
+  }
+
+  Uint32 total = 0;
+  const int intervalCount = app.tapCount - 1;
+  for (int i = 1; i <= intervalCount; ++i)
+    total += app.tapTimes[i] - app.tapTimes[i - 1];
+  if (intervalCount > 0) {
+    app.patch.echoTime = std::clamp(static_cast<float>(total) /
+                                    static_cast<float>(intervalCount) / 1000.0f,
+                                    0.05f, 1.5f);
+    updateAudio(app);
+    app.status = "TAP TEMPO " + std::to_string(static_cast<int>(std::round(app.patch.echoTime * 1000))) + " MS";
+  }
 }
 
 void adjust(App& app, int index, float direction) {
@@ -858,6 +897,8 @@ void action(App& app, int button, bool down, unsigned source) {
     if (app.assignMode) {
       if (app.selectedAxisField == 2) adjustAxis(app, app.selectedAxis, 2, 1);
     }
+    else if (app.page == 1 && app.selection == 11)
+      tapTempo(app, SDL_GetTicks());
     else if (app.selection == 14) {
       if (!app.editWithSelect && !app.selectSources) recall(app);
       else saveSelectedPreset(app);
@@ -935,6 +976,7 @@ void pointerDown(App& app, bool mouse, SDL_TouchID device, SDL_FingerID finger, 
   pointer.mouse = mouse;
   pointer.device = device;
   pointer.finger = finger;
+  pointer.startY = y;
   pointer.lastY = y;
   const unsigned source = 1u << (slot + 2);
 
@@ -1067,6 +1109,9 @@ void pointerMove(App& app, bool mouse, SDL_TouchID device, SDL_FingerID finger, 
 void pointerUp(App& app, bool mouse, SDL_TouchID device, SDL_FingerID finger) {
   const int slot = pointerIndex(app, mouse, device, finger);
   if (slot < 0) return;
+  Pointer& pointer = app.pointers[slot];
+  if (pointer.control == 11 && std::fabs(pointer.lastY - pointer.startY) < 8.0f)
+    tapTempo(app, SDL_GetTicks());
   const int held = app.pointers[slot].trigger;
   app.pointers[slot] = Pointer{};
   if (held >= 0) trigger(app, held, 1u << (slot + 2), false);
@@ -1130,7 +1175,7 @@ int main(int argc, char** argv) {
   loadTheme(app);
   loadFont(app);
 #ifdef __ANDROID__
-  SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+  SDL_SetHint(SDL_HINT_ORIENTATIONS, "Portrait PortraitUpsideDown LandscapeLeft LandscapeRight");
 #endif
   app.window = SDL_CreateWindow("ChooChoo Dub Siren", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                 width, height, (app.touchUi || std::getenv("DUBSIREN_HANDHELD")) ?
