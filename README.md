@@ -20,8 +20,9 @@ Supports joysticks, touchscreen, and classic Dpad.
 ## One siren, four voices
 
 Each trigger — **L1, L2, R1 and R2** — has its own pitch, oscillator waveform,
-LFO rate, LFO depth, LFO shape and retrigger setting. Play a trigger to select
-its voice, or select a voice with the D-pad.
+LFO rate, LFO depth, LFO shape and retrigger setting. The illuminated siren
+pads show which trigger to hold; play one to select its voice, or select a
+voice with the D-pad.
 
 We've added the ChooChooTracker tape echo effect, in case you don't have a Space Echo sends available on your mixer.  
 
@@ -75,13 +76,16 @@ A dead zone helps prevent accidental adjustments.
 
 ### 04 · Media
 
-Load one WAV, MP3 or FLAC track and play, pause or stop it while the siren and
-four one-shot sample pads remain available. Each pad has a picker for audio
-files in the bundled `samples` folder; add more samples there to expand the
-list. Windows uses the system file dialog for tracks, Android uses its audio
-document picker, and handheld builds browse the packaged `samples` folder.
-Audio is decoded to 48 kHz stereo in memory and tracks are limited to ten
-minutes.
+Load one WAV, MP3 or FLAC track and play, pause or stop it alongside the
+siren. The four sample pads are always visible on the Instrument screen, above
+the help text; tap a pad or select it and press **A** to play. On the Media
+screen, select a pad and press **A** or **X** only to load/replace its sample
+from the bundled `samples` folder. Windows uses the system file dialog for
+tracks, Android uses its audio document picker, and handheld builds browse the
+packaged `samples` folder. On touchscreens, tap a sample once to audition it and
+tap it again to load; with a controller, move the D-pad to audition and press
+**A** to load. Samples and tracks both feed the tape echo. Audio is decoded to
+48 kHz stereo in memory and tracks are limited to ten minutes.
 
 ## Controls
 
@@ -96,10 +100,12 @@ minutes.
 | A on PRESET or X | Load the selected preset |
 | Y | Save the selected user preset |
 | Select + A on PRESET | Save the selected user preset |
-| A on TIME / tap TIME | Set the delay time by tapping tempo |
-| Media: A | Play/pause the selected track or trigger the selected pad |
-| Media: X | Open a track, or pick a sample for the selected pad |
-| Media: D-pad | Select a track control or sample pad |
+| A on TIME / tap TIME or TAP TEMPO | Set the delay time by tapping tempo |
+| Instrument: A on a sample pad | Play the selected sample |
+| Media: A on track controls | Play/pause or stop the track |
+| Media: A/X on a sample slot | Load/replace that pad's sample |
+| Media: X on track controls | Open a track |
+| Media: D-pad | Select a track control or sample slot |
 | Start | Open or close stick settings |
 | B | Panic: stop the siren and clear the delay |
 | Select + Start | Quit |

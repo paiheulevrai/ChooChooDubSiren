@@ -24,7 +24,7 @@ class Siren {
   bool setPatch(const SirenPatch& patch);
   void setGate(bool down, bool retrigger = false);
   void panic();
-  void render(int16_t* output, std::size_t frames);
+  void render(int16_t* output, std::size_t frames, const int16_t* input = nullptr);
   static bool valid(const SirenPatch& patch);
 
  private:

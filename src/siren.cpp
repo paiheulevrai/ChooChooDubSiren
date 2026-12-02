@@ -64,11 +64,13 @@ float Siren::waveform(float phase, int shape) {
   }
 }
 
-void Siren::render(int16_t* output, std::size_t frames) {
+void Siren::render(int16_t* output, std::size_t frames, const int16_t* input) {
   const float smoothing = 1.0f - std::exp(-1.0f / (0.02f * rate_));
   const float gateStep = 1.0f / (0.005f * rate_);
   const float tone = 1.0f - std::exp(-2.0f * pi * 4000.0f / rate_);
   for (std::size_t i = 0; i < frames; ++i) {
+    const float inputLeft = input ? input[i * 2] / 32768.0f : 0.0f;
+    const float inputRight = input ? input[i * 2 + 1] / 32768.0f : 0.0f;
     pitch_ = smooth(pitch_, patch_.pitch, smoothing);
     speed_ = smooth(speed_, patch_.rate, smoothing);
     depth_ = smooth(depth_, patch_.depth, smoothing);
@@ -85,6 +87,7 @@ void Siren::render(int16_t* output, std::size_t frames) {
     if (waveBlend_ < 1.0f)
       wave = wave * waveBlend_ + waveform(phase_, previousWave_) * (1.0f - waveBlend_);
     const float dry = wave * envelope_ * volume_;
+    const float echoInput = dry + (inputLeft + inputRight) * 0.5f;
 
     delayPosition_ = smooth(delayPosition_, patch_.echoTime * rate_, smoothing);
     // Three tape heads and normalized feedback follow ChooChooTracker's MIT-licensed Tape Echo.
@@ -105,7 +108,7 @@ void Siren::render(int16_t* output, std::size_t frames) {
     if (patch_.echo) {
       tailFeedback_ = patch_.feedback;
     }
-    delay_[write_] = (patch_.echo && !clearing_ ? dry * patch_.echoMix : 0.0f) +
+    delay_[write_] = (patch_.echo && !clearing_ ? echoInput * patch_.echoMix : 0.0f) +
         (clearing_ ? 0.0f : filter_ * tailFeedback_ / 3.0f);
     if (++write_ == delay_.size()) write_ = 0;
     if (clearing_) {
@@ -125,7 +128,9 @@ void Siren::render(int16_t* output, std::size_t frames) {
     dcOutput_ = filtered;
     sample = std::clamp(filtered, -0.8f, 0.8f);
     const int16_t pcm = static_cast<int16_t>(sample * 32767.0f);
-    output[i * 2] = pcm;
-    output[i * 2 + 1] = pcm;
+    output[i * 2] = static_cast<int16_t>(std::lrint(
+        std::clamp(inputLeft + pcm / 32768.0f, -1.0f, 1.0f) * 32767.0f));
+    output[i * 2 + 1] = static_cast<int16_t>(std::lrint(
+        std::clamp(inputRight + pcm / 32768.0f, -1.0f, 1.0f) * 32767.0f));
   }
 }

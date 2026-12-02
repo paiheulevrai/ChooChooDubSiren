@@ -40,7 +40,7 @@ extern const uint8_t fonts16x24[9][95 * 48];
 
 namespace {
 constexpr int width = 640, height = 480;
-constexpr int parameterCount = 18, axisCount = 4, triggerCount = 4;
+constexpr int parameterCount = 22, axisCount = 4, triggerCount = 4;
 #ifdef __ANDROID__
 constexpr int androidAudioSelected = 1, androidAudioError = 2;
 #endif
@@ -123,6 +123,8 @@ struct App {
   std::string trackName = "NO TRACK LOADED";
   std::string mediaError;
   std::shared_ptr<AudioBuffer> track;
+  std::shared_ptr<AudioBuffer> preview;
+  uint64_t previewPosition = 0;
   std::array<std::shared_ptr<AudioBuffer>, 4> pads{};
   std::array<std::string, 4> padNames{};
   std::array<uint64_t, 4> padPositions{};
@@ -135,6 +137,7 @@ struct App {
   int pickerPad = 0;
   int pickerIndex = 0;
   int pickerOffset = 0;
+  bool pickerPreviewed = false;
   std::string status = "READY";
   std::array<int, axisCount> assignments{{1, 2, 3, 0}};
   std::array<int, axisCount> axisRate{{100, 100, 100, 100}};
@@ -150,6 +153,7 @@ struct App {
   int selection = 0;
   int page = 0;
   int logicalWidth = width;
+  int logicalHeight = height;
   int theme = 0;
   int font = 0;
   int preset = 0;
@@ -158,6 +162,7 @@ struct App {
   bool triggerBlocked = false;
   bool running = true;
   bool assignMode = false;
+  bool portraitUi = false;
 #ifdef __ANDROID__
   bool touchUi = true;
 #else
@@ -177,12 +182,10 @@ struct App {
 
 void audioCallback(void* user, Uint8* stream, int length) {
   App& app = *static_cast<App*>(user);
-  app.siren.render(reinterpret_cast<int16_t*>(stream), static_cast<std::size_t>(length) / 4);
   auto* samples = reinterpret_cast<int16_t*>(stream);
   const int frames = length / 4;
   for (int frame = 0; frame < frames; ++frame) {
-    float left = samples[frame * 2] / 32768.0f;
-    float right = samples[frame * 2 + 1] / 32768.0f;
+    float left = 0.0f, right = 0.0f;
     if (app.track && app.trackPlaying.load(std::memory_order_relaxed)) {
       if (app.trackPosition < app.track->frames()) {
         left += app.track->stereo[app.trackPosition * 2] / 32768.0f * app.trackVolume;
@@ -191,6 +194,11 @@ void audioCallback(void* user, Uint8* stream, int length) {
       } else {
         app.trackPlaying.store(false, std::memory_order_relaxed);
       }
+    }
+    if (app.preview && app.previewPosition < app.preview->frames()) {
+      left += app.preview->stereo[app.previewPosition * 2] / 32768.0f * 0.8f;
+      right += app.preview->stereo[app.previewPosition * 2 + 1] / 32768.0f * 0.8f;
+      ++app.previewPosition;
     }
     for (int pad = 0; pad < 4; ++pad) {
       const auto& clip = app.pads[pad];
@@ -203,6 +211,7 @@ void audioCallback(void* user, Uint8* stream, int length) {
     samples[frame * 2] = static_cast<int16_t>(std::lrint(std::clamp(left, -1.0f, 1.0f) * 32767.0f));
     samples[frame * 2 + 1] = static_cast<int16_t>(std::lrint(std::clamp(right, -1.0f, 1.0f) * 32767.0f));
   }
+  app.siren.render(samples, static_cast<std::size_t>(frames), samples);
   int peak = 0;
   for (int i = 0; i < length / 2; ++i)
     peak = std::max(peak, std::abs(static_cast<int>(samples[i])));
@@ -293,6 +302,40 @@ void refreshPicker(App& app) {
   if (error) app.status = "CANNOT READ SAMPLES FOLDER";
 }
 
+void stopPreview(App& app) {
+  SDL_LockAudioDevice(app.audio);
+  app.preview.reset();
+  app.previewPosition = 0;
+  SDL_UnlockAudioDevice(app.audio);
+}
+
+void previewPickerFile(App& app) {
+  if (app.pickerTarget != 1 || app.pickerIndex < 0 ||
+      app.pickerIndex >= static_cast<int>(app.pickerFiles.size())) return;
+  stopPreview(app);
+  AudioBuffer decoded;
+  std::string error;
+  if (!decodeAudioFile(app.pickerFiles[app.pickerIndex], decoded, error)) {
+    app.status = error;
+    app.pickerPreviewed = false;
+    return;
+  }
+  SDL_LockAudioDevice(app.audio);
+  app.preview = std::make_shared<AudioBuffer>(std::move(decoded));
+  app.previewPosition = 0;
+  SDL_UnlockAudioDevice(app.audio);
+  app.pickerPreviewed = true;
+  app.status = "SAMPLE PREVIEW";
+}
+
+void selectPickerIndex(App& app, int index) {
+  if (index < 0 || index >= static_cast<int>(app.pickerFiles.size()) ||
+      index == app.pickerIndex) return;
+  app.pickerIndex = index;
+  app.pickerPreviewed = false;
+  previewPickerFile(app);
+}
+
 void openPicker(App& app, int target, int pad = 0) {
   refreshPicker(app);
   if (app.pickerFiles.empty()) {
@@ -302,6 +345,8 @@ void openPicker(App& app, int target, int pad = 0) {
   app.pickerTarget = target;
   app.pickerPad = pad;
   app.pickerOpen = true;
+  app.pickerPreviewed = false;
+  stopPreview(app);
 }
 
 void loadTrack(App& app, const std::string& path) {
@@ -343,8 +388,23 @@ void choosePickerFile(App& app) {
   if (app.pickerIndex < 0 || app.pickerIndex >= static_cast<int>(app.pickerFiles.size())) return;
   const std::string path = app.pickerFiles[app.pickerIndex];
   app.pickerOpen = false;
+  stopPreview(app);
   if (app.pickerTarget == 0) loadTrack(app, path);
   else loadPad(app, app.pickerPad, path);
+}
+
+void tapPickerFile(App& app, int index) {
+  if (index < 0 || index >= static_cast<int>(app.pickerFiles.size())) return;
+  if (app.pickerTarget == 0) {
+    app.pickerIndex = index;
+    choosePickerFile(app);
+  } else if (index == app.pickerIndex && app.pickerPreviewed) {
+    choosePickerFile(app);
+  } else {
+    app.pickerIndex = index;
+    app.pickerPreviewed = false;
+    previewPickerFile(app);
+  }
 }
 
 void playPad(App& app, int pad) {
@@ -926,6 +986,67 @@ SDL_Rect livePadRect(const App& app, int index) {
   return {650 + (index % 2) * (w + 8), 105 + (index / 2) * 120, w, 104};
 }
 
+SDL_Rect samplePadRect(const App& app, int index) {
+  if (app.portraitUi) {
+    const int padWidth = (app.logicalWidth - 50) / 2;
+    return {20 + (index % 2) * (padWidth + 10), 174 + (index / 2) * 72, padWidth, 62};
+  }
+  if (app.touchUi) {
+    constexpr int margin = 20, gap = 8;
+    const int padWidth = (app.logicalWidth - margin * 2 - gap * 3) / 4;
+    return {margin + index * (padWidth + gap), 356, padWidth, 30};
+  }
+  return {20 + index * 151, 386, 145, 82};
+}
+
+SDL_Rect portraitSirenRect(const App& app, int index) {
+  constexpr int margin = 20, gap = 12;
+  const int padWidth = (app.logicalWidth - margin * 2 - gap) / 2;
+  return {margin + (index % 2) * (padWidth + gap), 668 + (index / 2) * 164, padWidth, 150};
+}
+
+std::string sampleLabel(const std::string& filename, std::size_t maxLength = 8) {
+  std::string name = std::filesystem::u8path(filename).stem().u8string();
+  std::transform(name.begin(), name.end(), name.begin(),
+                 [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+  return name.substr(0, maxLength);
+}
+
+void arcadePad(SDL_Renderer* r, const SDL_Rect& pad, bool loaded, bool selected,
+               const Palette& p) {
+  const bool compact = pad.h < 50;
+  const int shadow = compact ? 3 : 7;
+  const int inset = compact ? 2 : 3;
+  const int lampInset = compact ? 4 : 7;
+  rect(r, pad.x, pad.y + shadow, pad.w, pad.h - shadow, p.edge);
+  rect(r, pad.x, pad.y, pad.w, pad.h - shadow + 1, selected ? p.focus : p.chassis);
+  rect(r, pad.x + inset, pad.y + inset, pad.w - inset * 2,
+       pad.h - shadow - inset * 2, p.face);
+  const SDL_Color lamp = loaded ? p.accent : p.muted;
+  rect(r, pad.x + lampInset, pad.y + lampInset, pad.w - lampInset * 2,
+       pad.h - shadow - lampInset * 2, lamp);
+  if (!compact && loaded) {
+    const SDL_Color shine{
+        static_cast<Uint8>(std::min(255, static_cast<int>(lamp.r) + 52)),
+        static_cast<Uint8>(std::min(255, static_cast<int>(lamp.g) + 52)),
+        static_cast<Uint8>(std::min(255, static_cast<int>(lamp.b) + 52)), 255};
+    rect(r, pad.x + lampInset + 2, pad.y + lampInset + 2,
+         pad.w - (lampInset + 2) * 2, 3, shine);
+  }
+}
+
+void sirenPad(SDL_Renderer* r, const SDL_Rect& pad, int index, bool selected,
+              const Palette& p) {
+  arcadePad(r, pad, true, selected, p);
+  const SDL_Color label = p.label.r > 128 ? p.chassis : p.label;
+  const bool compact = pad.w < 110;
+  const int top = pad.y + (pad.h - (pad.h < 50 ? 3 : 7)) / 2 - 25;
+  centeredText(r, pad.x + pad.w / 2, top,
+               compact ? triggerNames[index] : "SIREN " + std::to_string(index + 1), label);
+  centeredText(r, pad.x + pad.w / 2, top + 26,
+               compact ? "PLAY" : "HOLD " + std::string(triggerNames[index]), label);
+}
+
 int touchLogicalWidth(int outputWidth, int outputHeight) {
   if (outputWidth <= 0 || outputHeight <= 0) return width;
   return std::clamp(static_cast<int>(std::round(
@@ -936,18 +1057,208 @@ bool configureViewport(App& app) {
   int w = width, h = height;
   if (app.touchUi && SDL_GetRendererOutputSize(app.renderer, &w, &h) != 0) return false;
   if (w <= 0 || h <= 0) return true;
-  app.logicalWidth = app.touchUi ? touchLogicalWidth(w, h) : width;
-  return SDL_RenderSetLogicalSize(app.renderer, app.logicalWidth, height) == 0;
+  app.portraitUi = app.touchUi && h > w;
+  app.logicalHeight = app.portraitUi ? 1200 : height;
+  app.logicalWidth = app.portraitUi ?
+      std::clamp(static_cast<int>(std::round(1200.0 * w / h)), 400, 700) :
+      (app.touchUi ? touchLogicalWidth(w, h) : width);
+  return SDL_RenderSetLogicalSize(app.renderer, app.logicalWidth, app.logicalHeight) == 0;
+}
+
+void drawPortrait(App& app, SDL_Renderer* r, const Palette& p) {
+  const int w = app.logicalWidth, h = app.logicalHeight;
+  const SDL_Color title = p.label.r > 128 ? p.label : SDL_Color{230, 230, 220, 255};
+  SDL_SetRenderDrawColor(r, p.background.r, p.background.g, p.background.b, 255);
+  SDL_RenderClear(r);
+  rect(r, 8, 8, w - 16, h - 16, p.edge);
+  rect(r, 12, 12, w - 24, h - 24, p.chassis);
+  rect(r, 12, 12, w - 24, 144, p.face);
+  text(r, 24, 14, "CHOOCHOO DUB SIREN", title);
+  text(r, 24, 38, std::string("PART ") + triggerNames[app.selectedInstrument], rastaGold);
+  const char* names[] = {"INST", "COMMON", "STICKS", "MEDIA"};
+  const int active = app.assignMode ? 2 : (app.page == 2 ? 3 : app.page);
+  const int tabWidth = (w - 50) / 2;
+  for (int i = 0; i < 4; ++i) {
+    const int x = 20 + (i % 2) * (tabWidth + 10);
+    const int y = 66 + (i / 2) * 42;
+    panel(r, x, y, tabWidth, 38, i == active, p);
+    centeredText(r, x + tabWidth / 2, y + 7, names[i], p.label);
+  }
+  const int stripeWidth = w - 24;
+  const int redWidth = stripeWidth / 3, goldWidth = (stripeWidth + 2) / 3;
+  rect(r, 12, 160, redWidth, 4, rastaRed);
+  rect(r, 12 + redWidth, 160, goldWidth, 4, rastaGold);
+  rect(r, 12 + redWidth + goldWidth, 160, stripeWidth - redWidth - goldWidth, 4, rastaGreen);
+
+  if (app.assignMode) {
+    const int innerWidth = w - 60;
+    const int assignWidth = innerWidth * 45 / 100;
+    const int rateWidth = 85;
+    const int invertWidth = innerWidth - assignWidth - rateWidth - 16;
+    for (int i = 0; i < axisCount; ++i) {
+      const int y = 174 + i * 194;
+      panel(r, 20, y, w - 40, 174, false, p);
+      text(r, 32, y + 10, axisNames[i], p.label);
+      const int assignX = 30, rateX = assignX + assignWidth + 8;
+      const int invertX = rateX + rateWidth + 8;
+      panel(r, assignX, y + 48, assignWidth, 112,
+            app.selectedAxis == i && app.selectedAxisField == 0, p);
+      panel(r, rateX, y + 48, rateWidth, 112,
+            app.selectedAxis == i && app.selectedAxisField == 1, p);
+      panel(r, invertX, y + 48, invertWidth, 112,
+            app.selectedAxis == i && app.selectedAxisField == 2, p);
+      centeredText(r, assignX + assignWidth / 2, y + 57, "ASSIGN", p.label);
+      centeredText(r, assignX + assignWidth / 2, y + 103,
+                   assignmentNames[app.assignments[i]], p.accent);
+      centeredText(r, rateX + rateWidth / 2, y + 57, "RATE", p.label);
+      centeredText(r, rateX + rateWidth / 2, y + 103,
+                   std::to_string(app.axisRate[i]) + "%", p.accent);
+      centeredText(r, invertX + invertWidth / 2, y + 57, "INVERT", p.label);
+      centeredText(r, invertX + invertWidth / 2, y + 103,
+                   app.axisInvert[i] ? "ON" : "OFF", p.accent);
+    }
+  } else if (app.page == 0) {
+    for (int i = 0; i < triggerCount; ++i)
+      sirenPad(r, portraitSirenRect(app, i), i,
+               app.selection == 3 + i || app.triggers[i] != 0 ||
+               app.selectedInstrument == i, p);
+    panel(r, 20, 326, w - 40, 218, false, p);
+    const char* controlNames[] = {"PITCH", "LFO RATE", "DEPTH"};
+    const float values[] = {
+        (app.patch.instruments[app.selectedInstrument].pitch - 80.0f) / 2920.0f,
+        (app.patch.instruments[app.selectedInstrument].rate - 0.1f) / 29.9f,
+        app.patch.instruments[app.selectedInstrument].depth / 3.0f};
+    const int controlWidth = (w - 60) / 3;
+    for (int i = 0; i < 3; ++i) {
+      const int cx = 30 + i * controlWidth + controlWidth / 2;
+      centeredText(r, cx, 338, controlNames[i], p.label);
+      dial(r, cx, 418, values[i], p);
+      centeredText(r, cx, 468, value(app, i), p.label);
+    }
+    const int optionWidth = (w - 52) / 3;
+    const int optionIds[] = {16, 7, 8};
+    const char* optionNames[] = {"WAVEFORM", "LFO WAVE", "RETRIG"};
+    for (int i = 0; i < 3; ++i) {
+      const int x = 20 + i * (optionWidth + 6);
+      panel(r, x, 558, optionWidth, 90, app.selection == optionIds[i], p);
+      centeredText(r, x + optionWidth / 2, 570, optionNames[i], p.label);
+      centeredText(r, x + optionWidth / 2, 610, value(app, optionIds[i]), p.accent);
+    }
+    for (int i = 0; i < 4; ++i) {
+      const SDL_Rect pad = samplePadRect(app, i);
+      const bool loaded = !app.padNames[i].empty();
+      arcadePad(r, pad, loaded, app.selection == 18 + i, p);
+      const std::size_t maxLength = static_cast<std::size_t>(std::max(1, pad.w / 16 - 3));
+      const std::string name = loaded ? sampleLabel(app.padNames[i], maxLength) : "EMPTY";
+      const SDL_Color labelColor = loaded ? (app.theme == 0 ? p.chassis : p.label) : p.label;
+      centeredText(r, pad.x + pad.w / 2, pad.y + 15,
+                   std::to_string(i + 1) + " " + name, labelColor);
+    }
+  } else if (app.page == 1) {
+    panel(r, 20, 174, w - 40, 145, app.selection == 9, p);
+    centeredText(r, w / 2, 184, "MASTER VOLUME", p.label);
+    dial(r, w / 2, 250, app.patch.volume / 0.5f, p);
+    centeredText(r, w / 2, 288, value(app, 9), p.label);
+
+    panel(r, 20, 337, w - 40, 230, false, p);
+    centeredText(r, w / 2, 346, "COMMON DELAY", p.label);
+    const int controlWidth = (w - 60) / 3;
+    const int ids[] = {11, 12, 13};
+    const char* controlNames[] = {"TIME", "FEEDBACK", "MIX"};
+    const float controlValues[] = {(app.patch.echoTime - 0.05f) / 1.45f,
+                                   app.patch.feedback / 0.85f, app.patch.echoMix / 0.75f};
+    for (int i = 0; i < 3; ++i) {
+      const int cx = 30 + i * controlWidth + controlWidth / 2;
+      centeredText(r, cx, 376, controlNames[i], p.label);
+      dial(r, cx, 443, controlValues[i], p);
+      centeredText(r, cx, 490, value(app, ids[i]), p.label);
+    }
+    const int echoWidth = (w - 50) / 2;
+    panel(r, 20, 578, echoWidth, 58, app.selection == 10, p);
+    centeredText(r, 20 + echoWidth / 2, 595, std::string("ECHO ") + value(app, 10), p.accent);
+    panel(r, 30 + echoWidth, 578, echoWidth, 58, false, p);
+    centeredText(r, 30 + echoWidth + echoWidth / 2, 595, "TAP TEMPO", p.accent);
+    panel(r, 20, 654, w - 40, 112, app.selection == 14, p);
+    centeredText(r, w / 2, 666, "PRESET", p.label);
+    centeredText(r, w / 2, 714, value(app, 14), p.accent);
+    const int halfWidth = (w - 50) / 2;
+    panel(r, 20, 784, halfWidth, 100, app.selection == 15, p);
+    panel(r, 30 + halfWidth, 784, halfWidth, 100, app.selection == 17, p);
+    centeredText(r, 20 + halfWidth / 2, 796, "THEME", p.label);
+    centeredText(r, 20 + halfWidth / 2, 842, value(app, 15), p.accent);
+    centeredText(r, 30 + halfWidth + halfWidth / 2, 796, "FONT", p.label);
+    centeredText(r, 30 + halfWidth + halfWidth / 2, 842, value(app, 17), p.accent);
+  } else {
+    const int controlWidth = (w - 50) / 2;
+    panel(r, 20, 174, w - 40, 294, false, p);
+    text(r, 32, 188, "TRACK PLAYER", p.label);
+    const std::size_t trackNameLength = static_cast<std::size_t>(std::max(1, (w - 64) / 16));
+    text(r, 32, 220, app.trackName.substr(0, trackNameLength), p.accent);
+    panel(r, 30, 260, controlWidth, 52, app.selection == 0, p);
+    panel(r, 40 + controlWidth, 260, controlWidth, 52, app.selection == 1, p);
+    centeredText(r, 30 + controlWidth / 2, 274, "OPEN TRACK", p.label);
+    centeredText(r, 40 + controlWidth + controlWidth / 2, 274,
+                 app.trackPlaying.load(std::memory_order_relaxed) ? "PAUSE" : "PLAY", p.label);
+    panel(r, 30, 326, w - 60, 52, app.selection == 2, p);
+    centeredText(r, w / 2, 340, "STOP", p.label);
+    text(r, 30, 392, "VOLUME", p.label);
+    rect(r, 30, 426, w - 60, 22, p.muted);
+    rect(r, 30, 426, static_cast<int>((w - 60) * app.trackVolume), 22, p.accent);
+
+    const int padWidth = (w - 50) / 2;
+    for (int i = 0; i < 4; ++i) {
+      const int x = 20 + (i % 2) * (padWidth + 10);
+      const int y = 492 + (i / 2) * 184;
+      panel(r, x, y, padWidth, 170, app.selection == 3 + i, p);
+      centeredText(r, x + padWidth / 2, y + 18, "PAD " + std::to_string(i + 1), p.label);
+      const std::string name = app.padNames[i].empty() ? "NO SAMPLE" :
+          sampleLabel(app.padNames[i], static_cast<std::size_t>(std::max(1, padWidth / 16 - 2)));
+      centeredText(r, x + padWidth / 2, y + 58, name, p.accent);
+      panel(r, x + 8, y + 112, padWidth - 16, 42, app.selection == 3 + i, p);
+      centeredText(r, x + padWidth / 2, y + 121, "LOAD", p.label);
+    }
+  }
+
+  text(r, 24, h - 126, app.status, p.accent);
+  const char* actions[] = {"PANIC", "EXIT", "LOAD", "SAVE"};
+  const int actionWidth = (w - 58) / 4;
+  const int actionY = h - 88;
+  for (int i = 0; i < 4; ++i) {
+    const int x = 20 + i * (actionWidth + 6);
+    panel(r, x, actionY, actionWidth, 64, false, p);
+    centeredText(r, x + actionWidth / 2, actionY + 19, actions[i], p.label);
+  }
+  if (app.pickerOpen) {
+    const int boxWidth = w - 40;
+    rect(r, 16, 218, boxWidth + 8, 544, p.edge);
+    rect(r, 20, 222, boxWidth, 536, p.inset);
+    centeredText(r, w / 2, 238, app.pickerTarget == 0 ? "SELECT TRACK" : "SELECT SAMPLE", p.label);
+    const int visible = std::min(10, static_cast<int>(app.pickerFiles.size()));
+    for (int row = 0; row < visible; ++row) {
+      const int index = app.pickerOffset + row;
+      if (index >= static_cast<int>(app.pickerFiles.size())) break;
+      panel(r, 28, 274 + row * 42, w - 56, 38, index == app.pickerIndex, p);
+      const std::string name = std::filesystem::u8path(app.pickerFiles[index]).filename().u8string();
+      text(r, 38, 281 + row * 42, name.substr(0, static_cast<std::size_t>((w - 76) / 16)), p.accent);
+    }
+    centeredText(r, w / 2, 704, app.pickerTarget == 1 ?
+                 "TAP PREVIEW / TAP AGAIN LOAD" : "TAP A FILE  B CANCEL", p.label);
+  }
+  SDL_RenderPresent(r);
 }
 
 void draw(App& app) {
   SDL_Renderer* r = app.renderer;
   renderedFont = app.font;
   const Palette p = palette(app.theme);
+  if (app.portraitUi) {
+    drawPortrait(app, r, p);
+    return;
+  }
   SDL_SetRenderDrawColor(r, p.background.r, p.background.g, p.background.b, 255);
   SDL_RenderClear(r);
-  rect(r, 8, 8, app.logicalWidth - 16, 464, p.edge);
-  rect(r, 12, 12, app.logicalWidth - 24, 456, p.chassis);
+  rect(r, 8, 8, app.logicalWidth - 16, app.logicalHeight - 16, p.edge);
+  rect(r, 12, 12, app.logicalWidth - 24, app.logicalHeight - 24, p.chassis);
   rect(r, 12, 12, app.logicalWidth - 24, 52, p.face);
   text(r, 24, 12, "CHOOCHOO DUB SIREN", p.label.r > 128 ? p.label : SDL_Color{230, 230, 220, 255});
   const SDL_Color headerAccent = rastaGold;
@@ -955,9 +1266,9 @@ void draw(App& app) {
     const char* names[] = {"INST", "COMMON", "STICKS", "MEDIA"};
     const int active = app.assignMode ? 2 : (app.page == 2 ? 3 : app.page);
     for (int i = 0; i < 4; ++i) {
-      const int x = 20 + i * 96;
-      panel(r, x, 35, 92, 28, i == active, p);
-      centeredText(r, x + 46, 38, names[i], p.label);
+      const int x = 20 + i * 118;
+      panel(r, x, 35, 114, 28, i == active, p);
+      centeredText(r, x + 57, 38, names[i], p.label);
     }
     text(r, 510, 37, std::string("PART ") + triggerNames[app.selectedInstrument], headerAccent);
   } else {
@@ -995,10 +1306,9 @@ void draw(App& app) {
   } else if (app.page == 0) {
     for (int i = 0; i < triggerCount; ++i) {
       const int x = 20 + i * 151;
-      panel(r, x, 70, 145, 55, app.selection == 3 + i, p);
-      text(r, x + 8, 74, triggerNames[i], p.label);
-      rect(r, x + 116, 77, 14, 14, app.selectedInstrument == i ? p.accent : p.muted);
-      centeredText(r, x + 72, 97, value(app, 3 + i), p.label);
+      sirenPad(r, {x, 70, 145, 55}, i,
+               app.selection == 3 + i || app.triggers[i] != 0 ||
+               app.selectedInstrument == i, p);
     }
     const Instrument& voice = app.patch.instruments[app.selectedInstrument];
     const float values[] = {(voice.pitch - 80.0f) / 2920.0f,
@@ -1020,6 +1330,25 @@ void draw(App& app) {
     panel(r, 422, 290, 195, 64, app.selection == 8, p);
     text(r, 432, 295, "RETRIG", p.label);
     text(r, 432, 323, value(app, 8), p.accent);
+    for (int i = 0; i < 4; ++i) {
+      const SDL_Rect pad = samplePadRect(app, i);
+      const bool loaded = !app.padNames[i].empty();
+      arcadePad(r, pad, loaded, app.selection == 18 + i, p);
+      const std::size_t maxLabelLength = app.touchUi ?
+          static_cast<std::size_t>(std::max(1, pad.w / 16 - 2)) : 8;
+      const std::string name = app.padNames[i].empty() ? "EMPTY" :
+                               sampleLabel(app.padNames[i], maxLabelLength);
+      const SDL_Color labelColor = loaded ? (app.theme == 0 ? p.chassis : p.label) : p.label;
+      if (app.touchUi) {
+        centeredText(r, pad.x + pad.w / 2, pad.y + 3,
+                     std::to_string(i + 1) + " " + name, labelColor);
+      } else {
+        centeredText(r, pad.x + pad.w / 2, pad.y + 7,
+                     ("PAD " + std::to_string(i + 1)).c_str(), labelColor);
+        centeredText(r, pad.x + pad.w / 2, pad.y + 32, name, labelColor);
+        centeredText(r, pad.x + pad.w / 2, pad.y + 55, "A PLAY", labelColor);
+      }
+    }
   } else if (app.page == 1) {
     panel(r, 20, 78, 146, 205, app.selection == 9, p);
     centeredText(r, 93, 91, "MASTER", p.label);
@@ -1040,9 +1369,11 @@ void draw(App& app) {
       dial(r, cx, 177, values[i], p);
       centeredText(r, cx, 219, value(app, ids[i]), p.label);
     }
-    panel(r, 187, 251, 420, 29, app.selection == 10, p);
+    panel(r, 187, 251, 205, 29, app.selection == 10, p);
     text(r, 202, 253, "ECHO", p.label);
-    text(r, 500, 253, value(app, 10), p.accent);
+    text(r, 320, 253, value(app, 10), p.accent);
+    panel(r, 402, 251, 205, 29, false, p);
+    centeredText(r, 504, 253, "TAP TEMPO", p.accent);
     panel(r, 20, 290, 195, 64, app.selection == 14, p);
     text(r, 30, 295, "PRESET", p.label);
     text(r, 25, 323, "<", p.accent);
@@ -1065,21 +1396,20 @@ void draw(App& app) {
                  app.trackPlaying.load(std::memory_order_relaxed) ? "PAUSE" : "PLAY", p.label);
     panel(r, 414, 130, 185, 42, app.selection == 2, p);
     centeredText(r, 506, 137, "STOP", p.label);
-    text(r, 26, 188, "TRACK VOL", p.label);
-    rect(r, 131, 190, 466, 16, p.muted);
-    rect(r, 131, 190, static_cast<int>(466 * app.trackVolume), 16, p.accent);
+    text(r, 26, 188, "VOL", p.label);
+    rect(r, 80, 190, 517, 16, p.muted);
+    rect(r, 80, 190, static_cast<int>(517 * app.trackVolume), 16, p.accent);
     panel(r, 20, 222, 600, 126, false, p);
-    centeredText(r, 320, 224, "SAMPLE PADS - TAP PAD TO PLAY", p.label);
+    centeredText(r, 320, 224, "SAMPLE PADS - LOAD / REPLACE", p.label);
     for (int i = 0; i < 4; ++i) {
       const int x = 23 + i * 150;
       panel(r, x, 246, 145, 98, app.selection == 3 + i, p);
       centeredText(r, x + 72, 250, ("PAD " + std::to_string(i + 1)).c_str(), p.label);
       centeredText(r, x + 72, 275, app.padNames[i].empty() ? "NO SAMPLE" :
-                   app.padNames[i].substr(0, 16).c_str(), p.accent);
-      panel(r, x + 7, 310, 131, 28, false, p);
-      centeredText(r, x + 72, 313, "PICK", p.label);
+                   sampleLabel(app.padNames[i]), p.accent);
+      panel(r, x + 7, 310, 131, 28, app.selection == 3 + i, p);
+      centeredText(r, x + 72, 313, "LOAD", p.label);
     }
-    centeredText(r, 320, 350, "ARROWS SELECT  A PLAY  X PICK  OPEN TRACK: S", p.label);
   }
 
   if (app.touchUi && app.logicalWidth >= 800) {
@@ -1088,15 +1418,11 @@ void draw(App& app) {
       centeredText(r, (app.logicalWidth + 620) / 2, 77, "LIVE PADS", p.label);
     for (int i = 0; i < triggerCount; ++i) {
       const SDL_Rect pad = livePadRect(app, i);
-      panel(r, pad.x, pad.y, pad.w, pad.h, app.triggers[i] != 0, p);
-      centeredText(r, pad.x + pad.w / 2, pad.y + 23, triggerNames[i], p.label);
-      const char* wave = waves[app.patch.instruments[i].wave];
-      if (static_cast<int>(std::strlen(wave)) * 16 + 12 <= pad.w)
-        centeredText(r, pad.x + pad.w / 2, pad.y + 57, wave, p.accent);
+      sirenPad(r, pad, i, app.triggers[i] != 0, p);
     }
   }
 
-  text(r, 24, 359, app.status, p.accent);
+  if (!app.touchUi || app.page != 0) text(r, 24, 359, app.status, p.accent);
   if (app.pickerOpen) {
     rect(r, 70, 76, 500, 280, p.edge);
     rect(r, 74, 80, 492, 272, p.inset);
@@ -1109,13 +1435,14 @@ void draw(App& app) {
       const std::string name = std::filesystem::u8path(app.pickerFiles[index]).filename().u8string();
       text(r, 94, 105 + row * 22, name.substr(0, 54), p.accent);
     }
-    centeredText(r, 320, 336, "UP/DOWN SELECT  A LOAD  B CANCEL", p.label);
+    centeredText(r, 320, 336, app.pickerTarget == 1 ?
+                 (app.touchUi ? "TAP PREVIEW / AGAIN LOAD" : "UP/DOWN PREVIEW  A LOAD  B CANCEL") :
+                 "UP/DOWN SELECT  A LOAD  B CANCEL", p.label);
   }
   if (app.touchUi) {
     for (int i = 0; i < triggerCount; ++i) {
       const int x = 20 + i * 70;
-      panel(r, x, 389, 65, 72, app.triggers[i] != 0, p);
-      centeredText(r, x + 32, 411, triggerNames[i], p.label);
+      sirenPad(r, {x, 389, 65, 72}, i, app.triggers[i] != 0, p);
     }
     const char* names[] = {"PANIC", "EXIT", "LOAD", "SAVE"};
     for (int i = 0; i < 4; ++i) {
@@ -1127,7 +1454,7 @@ void draw(App& app) {
     text(r, 24, 387, "SELECT PAGE  B/START BACK", p.label);
     text(r, 24, 412, "A TOGGLE INVERT  SELECT+B PANIC", p.label);
     text(r, 24, 437, "L1 L2 R1 R2 PLAY", p.label);
-  } else {
+  } else if (app.page != 0) {
     text(r, 24, 387, "DPAD NAV A+DPAD EDIT SELECT PAGE", p.label);
     text(r, 24, 412, "L1 L2 R1 R2 PLAY B PANIC START STICKS", p.label);
     text(r, 24, 437, "X LOAD Y SAVE SELECT+START EXIT", p.label);
@@ -1141,7 +1468,8 @@ int nextSelection(int selection, int button) {
     {3, 0, 3, 4}, {4, 1, 3, 5}, {5, 1, 4, 6}, {6, 2, 5, 6},
     {1, 4, 16, 8}, {2, 6, 7, 8}, {9, 14, 9, 11}, {12, 15, 9, 10},
     {11, 10, 9, 12}, {12, 10, 11, 13}, {13, 10, 12, 13}, {9, 14, 14, 15},
-    {10, 15, 14, 17}, {0, 3, 16, 7}, {10, 17, 15, 17}
+    {10, 15, 14, 17}, {0, 18, 16, 7}, {10, 17, 15, 17},
+    {16, 18, 18, 19}, {7, 19, 18, 20}, {8, 20, 19, 21}, {8, 21, 20, 21}
   };
   const int direction = button == SDL_CONTROLLER_BUTTON_DPAD_UP ? 0 :
                         button == SDL_CONTROLLER_BUTTON_DPAD_DOWN ? 1 :
@@ -1228,8 +1556,9 @@ void action(App& app, int button, bool down, unsigned source) {
       if (app.selection == 0) openTrackPicker(app);
       else if (app.selection == 1) toggleTrack(app);
       else if (app.selection == 2) stopTrack(app);
-      else if (app.selection >= 3 && app.selection <= 6) playPad(app, app.selection - 3);
-    }
+      else if (app.selection >= 3 && app.selection <= 6) openPicker(app, 1, app.selection - 3);
+    } else if (app.page == 0 && app.selection >= 18 && app.selection <= 21)
+      playPad(app, app.selection - 18);
     else if (app.selection == 14) {
       if (!app.editWithSelect && !app.selectSources) recall(app);
       else saveSelectedPreset(app);
@@ -1239,7 +1568,10 @@ void action(App& app, int button, bool down, unsigned source) {
   }
   if (!down) return;
   if (button == SDL_CONTROLLER_BUTTON_B) {
-    if (app.pickerOpen) app.pickerOpen = false;
+    if (app.pickerOpen) {
+      app.pickerOpen = false;
+      stopPreview(app);
+    }
     else if (app.assignMode && !app.selectSources) app.assignMode = false;
     else panic(app);
     return;
@@ -1256,8 +1588,8 @@ void action(App& app, int button, bool down, unsigned source) {
   if (app.pickerOpen && direction) {
     const int delta = button == SDL_CONTROLLER_BUTTON_DPAD_UP ||
                       button == SDL_CONTROLLER_BUTTON_DPAD_LEFT ? -1 : 1;
-    app.pickerIndex = std::clamp(app.pickerIndex + delta, 0,
-                                 static_cast<int>(app.pickerFiles.size()) - 1);
+    selectPickerIndex(app, std::clamp(app.pickerIndex + delta, 0,
+                                      static_cast<int>(app.pickerFiles.size()) - 1));
     if (app.pickerIndex < app.pickerOffset) app.pickerOffset = app.pickerIndex;
     if (app.pickerIndex >= app.pickerOffset + 10) app.pickerOffset = app.pickerIndex - 9;
     return;
@@ -1281,6 +1613,7 @@ void action(App& app, int button, bool down, unsigned source) {
   }
   if (direction) {
     if (app.heldButtons[SDL_CONTROLLER_BUTTON_A]) {
+      if (app.page == 0 && app.selection >= 18) return;
       const int magnitude = button == SDL_CONTROLLER_BUTTON_DPAD_UP ||
                             button == SDL_CONTROLLER_BUTTON_DPAD_DOWN ? 10 : 1;
       adjust(app, app.selection,
@@ -1308,6 +1641,144 @@ bool inside(float x, float y, int left, int top, int w, int h) {
   return x >= left && x < left + w && y >= top && y < top + h;
 }
 
+void portraitPointerDown(App& app, Pointer& pointer, unsigned source, float x, float y) {
+  const int w = app.logicalWidth;
+  if (inside(x, y, 20, 66, w - 40, 80)) {
+    const int tabWidth = (w - 50) / 2;
+    const int col = static_cast<int>((x - 20) / (tabWidth + 10));
+    const int row = static_cast<int>((y - 66) / 42);
+    if (col < 2 && row < 2 &&
+        inside(x, y, 20 + col * (tabWidth + 10), 66 + row * 42, tabWidth, 38))
+      selectScreen(app, row * 2 + col);
+    return;
+  }
+
+  const int actionWidth = (w - 58) / 4;
+  const int actionY = app.logicalHeight - 88;
+  if (inside(x, y, 20, actionY, w - 40, 64)) {
+    const int index = std::clamp(static_cast<int>((x - 20) / (actionWidth + 6)), 0, 3);
+    if (index == 0) panic(app);
+    else if (index == 1) app.running = false;
+    else if (index == 2) recall(app);
+    else saveSelectedPreset(app);
+    return;
+  }
+
+  if (app.assignMode) {
+    const int innerWidth = w - 60;
+    const int assignWidth = innerWidth * 45 / 100;
+    const int rateWidth = 85;
+    const int rateX = 30 + assignWidth + 8;
+    const int invertX = rateX + rateWidth + 8;
+    for (int i = 0; i < axisCount; ++i) {
+      const int yRow = 174 + i * 194;
+      if (!inside(x, y, 20, yRow, w - 40, 174)) continue;
+      app.selectedAxis = i;
+      if (inside(x, y, 30, yRow + 48, assignWidth, 112)) {
+        app.selectedAxisField = 0;
+        adjustAxis(app, i, 0, 1);
+      } else if (inside(x, y, rateX, yRow + 48, rateWidth, 112)) {
+        app.selectedAxisField = 1;
+        adjustAxis(app, i, 1, 1);
+      } else if (inside(x, y, invertX, yRow + 48, innerWidth - assignWidth - rateWidth - 16, 112)) {
+        app.selectedAxisField = 2;
+        adjustAxis(app, i, 2, 1);
+      }
+      return;
+    }
+    return;
+  }
+
+  if (app.page == 0) {
+    for (int i = 0; i < triggerCount; ++i) {
+      const SDL_Rect pad = portraitSirenRect(app, i);
+      if (inside(x, y, pad.x, pad.y, pad.w, pad.h)) {
+        app.selection = 3 + i;
+        pointer.trigger = i;
+        trigger(app, i, source, true);
+        return;
+      }
+    }
+    for (int i = 0; i < 4; ++i) {
+      const SDL_Rect pad = samplePadRect(app, i);
+      if (inside(x, y, pad.x, pad.y, pad.w, pad.h)) {
+        app.selection = 18 + i;
+        playPad(app, i);
+        return;
+      }
+    }
+    if (inside(x, y, 20, 326, w - 40, 218)) {
+      const int colWidth = (w - 60) / 3;
+      const int index = std::clamp(static_cast<int>((x - 30) / colWidth), 0, 2);
+      app.selection = index;
+      pointer.control = index;
+      return;
+    }
+    const int optionWidth = (w - 52) / 3;
+    for (int i = 0; i < 3; ++i) {
+      const int xOption = 20 + i * (optionWidth + 6);
+      if (inside(x, y, xOption, 558, optionWidth, 90)) {
+        const int options[] = {16, 7, 8};
+        app.selection = options[i];
+        adjust(app, options[i], 1);
+        return;
+      }
+    }
+  } else if (app.page == 1) {
+    if (inside(x, y, 20, 174, w - 40, 145)) {
+      app.selection = pointer.control = 9;
+    } else if (inside(x, y, 20, 337, w - 40, 230)) {
+      const int controlWidth = (w - 60) / 3;
+      const int index = std::clamp(static_cast<int>((x - 30) / controlWidth), 0, 2);
+      app.selection = pointer.control = 11 + index;
+    } else if (inside(x, y, 30 + (w - 50) / 2, 578, (w - 50) / 2, 58)) {
+      app.selection = 11;
+      tapTempo(app, SDL_GetTicks());
+    } else if (inside(x, y, 20, 578, (w - 50) / 2, 58)) {
+      app.selection = 10;
+      adjust(app, 10, 1);
+    } else if (inside(x, y, 20, 654, w - 40, 112)) {
+      app.selection = 14;
+      if (x < 20 + (w - 40) / 3) adjust(app, 14, -1);
+      else if (x >= w - 20 - (w - 40) / 3) adjust(app, 14, 1);
+      else recall(app);
+    } else if (inside(x, y, 20, 784, (w - 50) / 2, 100)) {
+      app.selection = 15;
+      adjust(app, 15, 1);
+    } else if (inside(x, y, 30 + (w - 50) / 2, 784, (w - 50) / 2, 100)) {
+      app.selection = 17;
+      adjust(app, 17, 1);
+    }
+  } else if (app.page == 2) {
+    const int controlWidth = (w - 50) / 2;
+    if (inside(x, y, 30, 260, controlWidth, 52)) {
+      app.selection = 0;
+      openTrackPicker(app);
+    } else if (inside(x, y, 40 + controlWidth, 260, controlWidth, 52)) {
+      app.selection = 1;
+      toggleTrack(app);
+    } else if (inside(x, y, 30, 326, w - 60, 52)) {
+      app.selection = 2;
+      stopTrack(app);
+    } else if (inside(x, y, 30, 426, w - 60, 22)) {
+      SDL_LockAudioDevice(app.audio);
+      app.trackVolume = std::clamp((x - 30) / static_cast<float>(w - 60), 0.0f, 1.0f);
+      SDL_UnlockAudioDevice(app.audio);
+    } else {
+      const int padWidth = (w - 50) / 2;
+      for (int i = 0; i < 4; ++i) {
+        const int xPad = 20 + (i % 2) * (padWidth + 10);
+        const int yPad = 492 + (i / 2) * 184;
+        if (inside(x, y, xPad, yPad, padWidth, 170)) {
+          app.selection = 3 + i;
+          openPicker(app, 1, i);
+          return;
+        }
+      }
+    }
+  }
+}
+
 int pointerIndex(const App& app, bool mouse, SDL_TouchID device, SDL_FingerID finger) {
   for (int i = 0; i < static_cast<int>(app.pointers.size()); ++i) {
     const Pointer& pointer = app.pointers[i];
@@ -1333,14 +1804,27 @@ void pointerDown(App& app, bool mouse, SDL_TouchID device, SDL_FingerID finger, 
   const unsigned source = 1u << (slot + 2);
 
   if (app.pickerOpen) {
-    if (inside(x, y, 84, 104, 472, 220)) {
+    if (app.portraitUi && inside(x, y, 28, 274, app.logicalWidth - 56, 420)) {
+      const int row = static_cast<int>((y - 274) / 42);
+      const int index = app.pickerOffset + row;
+      if (row >= 0 && row < 10 && index < static_cast<int>(app.pickerFiles.size())) {
+        tapPickerFile(app, index);
+      }
+    } else if (!app.portraitUi && inside(x, y, 84, 104, 472, 220)) {
       const int row = static_cast<int>((y - 104) / 22);
       const int index = app.pickerOffset + row;
       if (row >= 0 && row < 10 && index < static_cast<int>(app.pickerFiles.size())) {
-        app.pickerIndex = index;
-        choosePickerFile(app);
+        tapPickerFile(app, index);
       }
-    } else app.pickerOpen = false;
+    } else {
+      app.pickerOpen = false;
+      stopPreview(app);
+    }
+    return;
+  }
+
+  if (app.portraitUi) {
+    portraitPointerDown(app, pointer, source, x, y);
     return;
   }
 
@@ -1355,9 +1839,20 @@ void pointerDown(App& app, bool mouse, SDL_TouchID device, SDL_FingerID finger, 
     }
   }
 
+  if (app.page == 0) {
+    for (int i = 0; i < 4; ++i) {
+      const SDL_Rect pad = samplePadRect(app, i);
+      if (inside(x, y, pad.x, pad.y, pad.w, pad.h)) {
+        app.selection = 18 + i;
+        playPad(app, i);
+        return;
+      }
+    }
+  }
+
   if (app.touchUi && inside(x, y, 20, 35, 382, 28)) {
-    const int screen = static_cast<int>((x - 20) / 96);
-    if (screen < 4 && inside(x, y, 20 + screen * 96, 35, 92, 28) &&
+    const int screen = static_cast<int>((x - 20) / 118);
+    if (screen < 4 && inside(x, y, 20 + screen * 118, 35, 114, 28) &&
         screen != (app.assignMode ? 2 : (app.page == 2 ? 3 : app.page)))
       selectScreen(app, screen);
     return;
@@ -1409,22 +1904,29 @@ void pointerDown(App& app, bool mouse, SDL_TouchID device, SDL_FingerID finger, 
     } else if (inside(x, y, 414, 130, 185, 42)) {
       app.selection = 2;
       stopTrack(app);
-    } else if (inside(x, y, 131, 190, 466, 16)) {
+    } else if (inside(x, y, 80, 190, 517, 16)) {
       SDL_LockAudioDevice(app.audio);
-      app.trackVolume = std::clamp((x - 131) / 466.0f, 0.0f, 1.0f);
+      app.trackVolume = std::clamp((x - 80) / 517.0f, 0.0f, 1.0f);
       SDL_UnlockAudioDevice(app.audio);
     } else {
       for (int i = 0; i < 4; ++i) {
         const int xPad = 23 + i * 150;
         if (inside(x, y, xPad, 246, 145, 98)) {
           app.selection = 3 + i;
-          if (y >= 310) openPicker(app, 1, i);
-          else playPad(app, i);
+          openPicker(app, 1, i);
           return;
         }
       }
     }
   } else if (app.page == 0) {
+    for (int i = 0; i < 4; ++i) {
+      const SDL_Rect pad = samplePadRect(app, i);
+      if (inside(x, y, pad.x, pad.y, pad.w, pad.h)) {
+        app.selection = 18 + i;
+        playPad(app, i);
+        return;
+      }
+    }
     for (int i = 0; i < triggerCount; ++i) {
       if (inside(x, y, 20 + i * 151, 70, 145, 55)) {
         pointer.trigger = i;
@@ -1451,7 +1953,8 @@ void pointerDown(App& app, bool mouse, SDL_TouchID device, SDL_FingerID finger, 
         return;
       }
     }
-    if (inside(x, y, 187, 251, 420, 29)) { app.selection = 10; adjust(app, 10, 1); }
+    if (inside(x, y, 187, 251, 205, 29)) { app.selection = 10; adjust(app, 10, 1); }
+    else if (inside(x, y, 402, 251, 205, 29)) { app.selection = 11; tapTempo(app, SDL_GetTicks()); }
     else if (inside(x, y, 20, 290, 195, 64)) {
       app.selection = 14;
       if (x < 60) adjust(app, 14, -1);
@@ -1626,9 +2129,11 @@ int main(int argc, char** argv) {
         const SDL_TouchFingerEvent& finger = event.tfinger;
         if (finger.touchId == SDL_MOUSE_TOUCHID) continue;
         if (event.type == SDL_FINGERDOWN)
-          pointerDown(app, false, finger.touchId, finger.fingerId, finger.x * app.logicalWidth, finger.y * height);
+          pointerDown(app, false, finger.touchId, finger.fingerId,
+                      finger.x * app.logicalWidth, finger.y * app.logicalHeight);
         else if (event.type == SDL_FINGERMOTION)
-          pointerMove(app, false, finger.touchId, finger.fingerId, finger.y * height);
+          pointerMove(app, false, finger.touchId, finger.fingerId,
+                      finger.y * app.logicalHeight);
         else pointerUp(app, false, finger.touchId, finger.fingerId);
       } else if (event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP) {
         if (event.button.which == SDL_TOUCH_MOUSEID || event.button.button != SDL_BUTTON_LEFT) continue;

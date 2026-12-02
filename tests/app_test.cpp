@@ -45,6 +45,8 @@ int main(int argc, char** argv) {
   std::string decodeError;
   assert(decodeAudioFile("samples/air-horn.wav", decodedSample, decodeError));
   assert(decodedSample.frames() > 0 && decodedSample.stereo.size() % 2 == 0);
+  assert(sampleLabel("kick-scratch.wav") == "KICK-SCR");
+  assert(sampleLabel("tom-dub.wav") == "TOM-DUB");
   assert(!decodeAudioFile("samples/unsupported.ogg", decodedSample, decodeError));
   assert(decodeError == "Use WAV, MP3 or FLAC");
   for (int i = 2; i < argc; ++i) {
@@ -54,7 +56,19 @@ int main(int argc, char** argv) {
   }
   openPicker(app, 1, 0);
   assert(app.pickerOpen && app.pickerFiles.size() == 10);
-  app.pickerOpen = false;
+  press(app, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+  assert(app.pickerIndex == 1 && app.pickerPreviewed && app.preview);
+  int16_t previewOutput[4]{};
+  audioCallback(&app, reinterpret_cast<Uint8*>(previewOutput), sizeof(previewOutput));
+  assert(app.previewPosition == 2);
+  press(app, SDL_CONTROLLER_BUTTON_A);
+  assert(!app.pickerOpen && !app.preview && app.padNames[0] ==
+         std::filesystem::u8path(app.pickerFiles[1]).filename().u8string());
+  openPicker(app, 1, 0);
+  tapPickerFile(app, 0);
+  assert(app.pickerOpen && app.pickerPreviewed && app.preview);
+  tapPickerFile(app, 0);
+  assert(!app.pickerOpen && !app.preview);
   app.track = std::make_shared<AudioBuffer>();
   app.track->stereo = {8192, -8192, 16384, -16384};
   app.trackPosition = 0;
@@ -71,12 +85,42 @@ int main(int argc, char** argv) {
   app.page = 2;
   app.selection = 3;
   press(app, SDL_CONTROLLER_BUTTON_A);
+  assert(app.pickerOpen && app.pickerTarget == 1 && app.pickerPad == 0);
+  app.pickerOpen = false;
+  app.page = 0;
+  app.selection = 16;
+  press(app, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+  assert(app.selection == 18);
+  app.padPositions[0] = 1;
+  press(app, SDL_CONTROLLER_BUTTON_A);
   assert(app.padPositions[0] == 0);
   int16_t padOutput[2]{};
   audioCallback(&app, reinterpret_cast<Uint8*>(padOutput), sizeof(padOutput));
   assert(padOutput[0] == 4096 && padOutput[1] == 4096 && app.padPositions[0] == 1);
-  app.page = 0;
+  app.padPositions[0] = 1;
+  pointerDown(app, true, 0, 0, 50, 400);
+  assert(app.padPositions[0] == 0);
+  pointerUp(app, true, 0, 0);
+  press(app, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+  assert(app.selection == 19);
+  app.page = 2;
   app.selection = 3;
+  press(app, SDL_CONTROLLER_BUTTON_A);
+  assert(app.pickerOpen && app.pickerTarget == 1 && app.pickerPad == 0);
+  app.pickerOpen = false;
+
+  app.patch.echo = true;
+  app.patch.echoTime = 0.05f;
+  app.patch.echoMix = 0.75f;
+  app.patch.feedback = 0.45f;
+  updateAudio(app);
+  app.pads[0]->stereo = {12000, 12000};
+  app.padPositions[0] = 0;
+  std::vector<int16_t> echoedSample(12000 * 2);
+  audioCallback(&app, reinterpret_cast<Uint8*>(echoedSample.data()),
+                static_cast<int>(echoedSample.size() * sizeof(int16_t)));
+  assert(std::any_of(echoedSample.begin() + 1000 * 2, echoedSample.end(),
+                     [](int16_t sample) { return sample != 0; }));
 
   std::vector<std::array<int16_t, 1024>> factoryAudio;
   for (int i = 0; i < 4; ++i) {
@@ -441,7 +485,8 @@ int main(int argc, char** argv) {
         if (reachable[from])
           for (int direction : directions) reachable[nextSelection(from, direction)] = true;
     for (int index = 0; index < parameterCount; ++index)
-      assert(reachable[index] == (page == 0 ? index <= 8 || index == 16 :
+      assert(reachable[index] == (page == 0 ? index <= 8 || index == 16 ||
+                                                   (index >= 18 && index <= 21) :
                                                    (index >= 9 && index <= 15) || index == 17));
   }
   assert(std::fabs(dialAngle(0) + 5.0f * 3.14159265358979323846f / 6.0f) < 0.0001f);
@@ -492,6 +537,39 @@ int main(int argc, char** argv) {
   int logicalWidth = 0, logicalHeight = 0;
   SDL_RenderGetLogicalSize(renderer, &logicalWidth, &logicalHeight);
   assert(logicalWidth == 960 && logicalHeight == 480);
+  SDL_DestroyRenderer(renderer);
+  SDL_FreeSurface(surface);
+
+  surface = SDL_CreateRGBSurfaceWithFormat(0, 450, 1200, 32, SDL_PIXELFORMAT_ARGB8888);
+  assert(surface);
+  renderer = SDL_CreateSoftwareRenderer(surface);
+  assert(renderer);
+  App portrait;
+  portrait.touchUi = true;
+  portrait.renderer = renderer;
+  portrait.sampleDirectory = "samples";
+  assert(configureViewport(portrait));
+  assert(portrait.portraitUi && portrait.logicalWidth == 450 && portrait.logicalHeight == 1200);
+  const SDL_Rect lastPortraitPad = samplePadRect(portrait, 3);
+  assert(lastPortraitPad.x + lastPortraitPad.w == portrait.logicalWidth - 20);
+  assert(samplePadRect(portrait, 0).y < portraitSirenRect(portrait, 0).y);
+  draw(portrait);
+  pointerDown(portrait, false, 1, 102, 100, portraitSirenRect(portrait, 2).y + 40);
+  assert(portrait.activeTrigger == 2);
+  pointerUp(portrait, false, 1, 102);
+  assert(portrait.activeTrigger < 0);
+  portrait.page = 1;
+  pointerDown(portrait, false, 1, 103, 350, 600);
+  pointerUp(portrait, false, 1, 103);
+  assert(portrait.tapCount == 1 && portrait.status == "TAP AGAIN");
+  portrait.page = 0;
+  pointerDown(portrait, false, 1, 100, 240, 120);
+  pointerUp(portrait, false, 1, 100);
+  assert(portrait.page == 2 && !portrait.assignMode);
+  pointerDown(portrait, false, 1, 101, 30, 520);
+  assert(portrait.pickerOpen && portrait.pickerTarget == 1 && portrait.pickerPad == 0);
+  draw(portrait);
+  pointerUp(portrait, false, 1, 101);
   SDL_DestroyRenderer(renderer);
   SDL_FreeSurface(surface);
 
@@ -572,7 +650,7 @@ int main(int argc, char** argv) {
   assert(mobile.page == 1 && !mobile.assignMode && mobile.selection == 9);
   pointerDown(mobile, false, 3, 2, 100, 420);
   assert(mobile.activeTrigger == 1);
-  tap(3, 240, 46);
+  tap(3, 280, 46);
   assert(mobile.assignMode && mobile.activeTrigger == 1);
   pointerUp(mobile, false, 3, 2);
   assert(!mobile.gateSources);
@@ -614,7 +692,7 @@ int main(int argc, char** argv) {
   assert(largePad.x + largePad.w <= mobile.logicalWidth - 20);
   pointerDown(mobile, false, 4, 1, largePad.x + largePad.w / 2, largePad.y + largePad.h / 2);
   assert(mobile.activeTrigger == 3 && mobile.selectedInstrument == 3);
-  tap(14, 240, 46);
+  tap(14, 280, 46);
   assert(mobile.assignMode && mobile.activeTrigger == 3);
   pointerUp(mobile, false, 4, 1);
   assert(!mobile.gateSources);
