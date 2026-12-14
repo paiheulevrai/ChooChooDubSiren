@@ -83,9 +83,11 @@ jobs:
           script: |
             adb install "$RUNNER_TEMP/ChooChooDubSiren-Android-touch-preview.apk"
             adb shell settings put system accelerometer_rotation 0
-            adb shell settings put system user_rotation 1
+            adb shell settings put system user_rotation 0
             adb shell am start -n com.paiheulevrai.choochoodubsiren/org.libsdl.app.SirenActivity
             sleep 15
+            adb shell settings put system user_rotation 1
+            sleep 5
             adb shell pidof com.paiheulevrai.choochoodubsiren
             adb exec-out screencap -p > "$RUNNER_TEMP/android-before.png"
             python3 packaging/android/tap-header.py "$RUNNER_TEMP/android-before.png" common
