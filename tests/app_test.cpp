@@ -41,6 +41,16 @@ int main(int argc, char** argv) {
   app.audio = SDL_OpenAudioDevice(nullptr, 0, &desired, nullptr, 0);
   assert(app.audio);
 
+  App installedSamples;
+  installedSamples.audio = app.audio;
+  installedSamples.folder = folder;
+  initializeMedia(installedSamples);
+  assert(installedSamples.status == "SAMPLES READY");
+  for (int pad = 0; pad < 4; ++pad) {
+    assert(installedSamples.pads[pad]);
+    assert(installedSamples.padNames[pad] == bundledSamples[pad]);
+  }
+
   AudioBuffer decodedSample;
   std::string decodeError;
   assert(decodeAudioFile("samples/air-horn.wav", decodedSample, decodeError));
@@ -55,7 +65,7 @@ int main(int argc, char** argv) {
     assert(formatSample.frames() > 0);
   }
   openPicker(app, 1, 0);
-  assert(app.pickerOpen && app.pickerFiles.size() == 10);
+  assert(app.pickerOpen && app.pickerFiles.size() == bundledSampleCount);
   press(app, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
   assert(app.pickerIndex == 1 && app.pickerPreviewed && app.preview);
   int16_t previewOutput[4]{};

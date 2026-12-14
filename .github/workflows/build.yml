@@ -166,11 +166,12 @@ jobs:
           cat > notes.txt <<EOF
           ## ChooChoo Dub Siren $RELEASE_TAG
 
-          - Native 16x24 text and nine selectable fonts in COMMON, saved between sessions.
-          - Windows, PortMaster, MiyooPorts and NextUI Pak builds; Android touch preview.
+          - Four factory samples, with sample pads and a WAV, MP3 and FLAC track player.
+          - Android touch controls, automatic portrait/landscape layout and a personal SAF sample folder.
+          - Nine selectable fonts and Windows, PortMaster, MiyooPorts and NextUI builds.
           - Built and tested from commit \`$GITHUB_SHA\`.
 
-          Android is signed with a temporary debug key. Upgrading may require uninstalling the previous APK, which deletes its private settings and presets. Android hardware and audio latency have not been tested.
+          Android is signed with a temporary debug key. Upgrading may require uninstalling the previous APK, which deletes its private settings and presets. Audio latency varies by device; test before playing live.
           EOF
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "ChooChoo Dub Siren $RELEASE_TAG" --notes-file notes.txt \

@@ -82,7 +82,9 @@ jobs:
           disable-animations: true
           script: |
             adb install "$RUNNER_TEMP/ChooChooDubSiren-Android-touch-preview.apk"
-            adb shell am start -n com.paiheulevrai.choochoodubsiren/org.libsdl.app.SDLActivity
+            adb shell settings put system accelerometer_rotation 0
+            adb shell settings put system user_rotation 1
+            adb shell am start -n com.paiheulevrai.choochoodubsiren/org.libsdl.app.SirenActivity
             sleep 15
             adb shell pidof com.paiheulevrai.choochoodubsiren
             adb exec-out screencap -p > "$RUNNER_TEMP/android-before.png"
@@ -107,6 +109,15 @@ jobs:
             ! cmp -s "$RUNNER_TEMP/android-sticks.png" "$RUNNER_TEMP/android-instrument.png"
             ! cmp -s "$RUNNER_TEMP/android-instrument.png" "$RUNNER_TEMP/android-pad.png"
             grep -q 'Running main function SDL_main' "$RUNNER_TEMP/android-logcat.txt"
+            adb shell settings put system user_rotation 0
+            sleep 3
+            adb exec-out screencap -p > "$RUNNER_TEMP/android-portrait.png"
+            python3 -c 'import struct,sys; w,h=struct.unpack(">II",open(sys.argv[1],"rb").read(24)[16:24]); assert h > w, (w,h)' "$RUNNER_TEMP/android-portrait.png"
+            adb shell settings put system user_rotation 1
+            sleep 3
+            adb exec-out screencap -p > "$RUNNER_TEMP/android-landscape.png"
+            python3 -c 'import struct,sys; w,h=struct.unpack(">II",open(sys.argv[1],"rb").read(24)[16:24]); assert w > h, (w,h)' "$RUNNER_TEMP/android-landscape.png"
+            adb shell pidof com.paiheulevrai.choochoodubsiren
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -118,6 +129,8 @@ jobs:
             ${{ runner.temp }}/android-sticks.png
             ${{ runner.temp }}/android-instrument.png
             ${{ runner.temp }}/android-pad.png
+            ${{ runner.temp }}/android-portrait.png
+            ${{ runner.temp }}/android-landscape.png
             ${{ runner.temp }}/android-logcat.txt
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4

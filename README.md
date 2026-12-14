@@ -80,12 +80,20 @@ Load one WAV, MP3 or FLAC track and play, pause or stop it alongside the
 siren. The four sample pads are always visible on the Instrument screen, above
 the help text; tap a pad or select it and press **A** to play. On the Media
 screen, select a pad and press **A** or **X** only to load/replace its sample
-from the bundled `samples` folder. Windows uses the system file dialog for
-tracks, Android uses its audio document picker, and handheld builds browse the
-packaged `samples` folder. On touchscreens, tap a sample once to audition it and
+from the bundled `samples` folder. On Android, **Common > Sample Folder** selects
+a personal folder with the system picker. In a pad's sample list, choose
+**Browse Device Files** to select a WAV, MP3 or FLAC file; Android will attempt
+to open the chosen folder first. Access is remembered, but Android may restrict
+which folders can be selected. The bundled samples remain available.
+Windows uses the system file dialog for tracks, Android uses its audio document
+picker, and handheld builds browse the packaged `samples` folder. In the bundled
+sample list, tap a sample once to audition it and
 tap it again to load; with a controller, move the D-pad to audition and press
 **A** to load. Samples and tracks both feed the tape echo. Audio is decoded to
 48 kHz stereo in memory and tracks are limited to ten minutes.
+
+Only import recordings you have the right to use. A download button or
+non-commercial use alone does not grant permission to redistribute a recording.
 
 ## Controls
 

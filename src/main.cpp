@@ -42,7 +42,7 @@ namespace {
 constexpr int width = 640, height = 480;
 constexpr int parameterCount = 22, axisCount = 4, triggerCount = 4;
 #ifdef __ANDROID__
-constexpr int androidAudioSelected = 1, androidAudioError = 2;
+constexpr int androidAudioSelected = 1, androidAudioError = 2, androidSampleSelected = 3;
 #endif
 constexpr int leftTrigger = SDL_CONTROLLER_BUTTON_MAX;
 constexpr int rightTrigger = SDL_CONTROLLER_BUTTON_MAX + 1;
@@ -57,9 +57,7 @@ const char* fontNames[] = {"DEFAULT", "CONSOLE", "ELEKTRON", "IBM VGA", "CAMCORD
 constexpr int fontCount = sizeof(fontNames) / sizeof(fontNames[0]);
 int renderedFont = 0;
 const char* bundledSamples[] = {
-  "air-horn.wav", "chiptune-bling.wav", "kick-scratch.wav", "tom-dub.wav",
-  "cc0-cricket-chirp.wav", "cc0-deep-boom.wav", "cc0-gong-hit.wav",
-  "cc0-group-ooh.wav", "cc0-vinyl-scratch.wav", "cc0-metal-clang.wav"
+  "air-horn.wav", "poweron.wav", "rewind.wav", "scratch.wav"
 };
 constexpr int bundledSampleCount = sizeof(bundledSamples) / sizeof(bundledSamples[0]);
 
@@ -336,9 +334,35 @@ void selectPickerIndex(App& app, int index) {
   previewPickerFile(app);
 }
 
+#ifdef __ANDROID__
+void callAndroidPicker(App& app, const char* method, int pad = -1) {
+  JNIEnv* env = static_cast<JNIEnv*>(SDL_AndroidGetJNIEnv());
+  jobject activity = static_cast<jobject>(SDL_AndroidGetActivity());
+  if (!env || !activity) { app.status = "ANDROID PICKER UNAVAILABLE"; return; }
+  jclass activityClass = env->GetObjectClass(activity);
+  jmethodID openPicker = env->GetMethodID(activityClass, method, pad < 0 ? "()V" : "(I)V");
+  if (openPicker) {
+    if (pad < 0) env->CallVoidMethod(activity, openPicker);
+    else env->CallVoidMethod(activity, openPicker, static_cast<jint>(pad));
+  }
+  if (!openPicker || env->ExceptionCheck()) {
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    app.status = "ANDROID PICKER FAILED";
+  }
+  env->DeleteLocalRef(activityClass);
+  env->DeleteLocalRef(activity);
+}
+#endif
+
 void openPicker(App& app, int target, int pad = 0) {
   refreshPicker(app);
   if (app.pickerFiles.empty()) {
+#ifdef __ANDROID__
+    if (target == 1) {
+      callAndroidPicker(app, "openSamplePicker", pad);
+      return;
+    }
+#endif
     app.status = "NO AUDIO FILES IN SAMPLES";
     return;
   }
@@ -451,25 +475,14 @@ void openTrackPicker(App& app) {
   if (GetOpenFileNameW(&dialog)) loadTrack(app, std::filesystem::path(selected.data()).u8string());
   else if (CommDlgExtendedError()) app.status = "FILE PICKER ERROR";
 #elif defined(__ANDROID__)
-  JNIEnv* env = static_cast<JNIEnv*>(SDL_AndroidGetJNIEnv());
-  jobject activity = static_cast<jobject>(SDL_AndroidGetActivity());
-  if (!env || !activity) { app.status = "ANDROID PICKER UNAVAILABLE"; return; }
-  jclass activityClass = env->GetObjectClass(activity);
-  jmethodID openPicker = env->GetMethodID(activityClass, "openAudioPicker", "()V");
-  if (openPicker) env->CallVoidMethod(activity, openPicker);
-  if (!openPicker || env->ExceptionCheck()) {
-    if (env->ExceptionCheck()) env->ExceptionClear();
-    app.status = "ANDROID PICKER FAILED";
-  }
-  env->DeleteLocalRef(activityClass);
-  env->DeleteLocalRef(activity);
+  callAndroidPicker(app, "openAudioPicker");
 #else
   openPicker(app, 0);
 #endif
 }
 
 #ifdef __ANDROID__
-void pushAndroidPickerEvent(int code, JNIEnv* env, jstring value) {
+void pushAndroidPickerEvent(int code, JNIEnv* env, jstring value, int pad = 0) {
   const char* text = env->GetStringUTFChars(value, nullptr);
   if (!text) return;
   std::string* payload = new (std::nothrow) std::string(text);
@@ -479,6 +492,7 @@ void pushAndroidPickerEvent(int code, JNIEnv* env, jstring value) {
   event.type = SDL_USEREVENT;
   event.user.code = code;
   event.user.data1 = payload;
+  event.user.data2 = reinterpret_cast<void*>(static_cast<intptr_t>(pad));
   if (SDL_PushEvent(&event) != 1) delete payload;
 }
 #endif
@@ -531,7 +545,7 @@ void initializeMedia(App& app) {
   }
 #endif
   refreshPicker(app);
-  const char* defaults[] = {"air-horn.wav", "kick-scratch.wav", "tom-dub.wav", "chiptune-bling.wav"};
+  const char* defaults[] = {"air-horn.wav", "poweron.wav", "rewind.wav", "scratch.wav"};
   bool allPadsLoaded = true;
   bool loadFailed = false;
   for (int pad = 0; pad < 4; ++pad) {
@@ -544,7 +558,7 @@ void initializeMedia(App& app) {
       if (app.status == "READY") app.status = "SAMPLES MISSING";
     }
   }
-  const bool ready = app.pickerFiles.size() >= 10 && allPadsLoaded &&
+  const bool ready = app.pickerFiles.size() >= bundledSampleCount && allPadsLoaded &&
       std::all_of(app.pads.begin(), app.pads.end(), [](const auto& pad) { return !!pad; });
   if (ready) app.status = "SAMPLES READY";
   else if (!loadFailed) app.status = "SAMPLES MISSING";
@@ -1188,6 +1202,10 @@ void drawPortrait(App& app, SDL_Renderer* r, const Palette& p) {
     centeredText(r, 20 + halfWidth / 2, 842, value(app, 15), p.accent);
     centeredText(r, 30 + halfWidth + halfWidth / 2, 796, "FONT", p.label);
     centeredText(r, 30 + halfWidth + halfWidth / 2, 842, value(app, 17), p.accent);
+#ifdef __ANDROID__
+    panel(r, 20, 904, w - 40, 60, false, p);
+    centeredText(r, w / 2, 922, "SAMPLE FOLDER", p.label);
+#endif
   } else {
     const int controlWidth = (w - 50) / 2;
     panel(r, 20, 174, w - 40, 294, false, p);
@@ -1241,8 +1259,14 @@ void drawPortrait(App& app, SDL_Renderer* r, const Palette& p) {
       const std::string name = std::filesystem::u8path(app.pickerFiles[index]).filename().u8string();
       text(r, 38, 281 + row * 42, name.substr(0, static_cast<std::size_t>((w - 76) / 16)), p.accent);
     }
-    centeredText(r, w / 2, 704, app.pickerTarget == 1 ?
-                 "TAP PREVIEW / TAP AGAIN LOAD" : "TAP A FILE  B CANCEL", p.label);
+#ifdef __ANDROID__
+    if (app.pickerTarget == 1) {
+      panel(r, 28, 700, w - 56, 44, false, p);
+      centeredText(r, w / 2, 710, "BROWSE DEVICE FILES", p.label);
+    } else
+#endif
+      centeredText(r, w / 2, 704, app.pickerTarget == 1 ?
+                   "TAP PREVIEW / TAP AGAIN LOAD" : "TAP A FILE  B CANCEL", p.label);
   }
   SDL_RenderPresent(r);
 }
@@ -1385,6 +1409,10 @@ void draw(App& app) {
     panel(r, 422, 290, 195, 64, app.selection == 17, p);
     text(r, 432, 295, "FONT", p.label);
     text(r, 432, 323, value(app, 17), p.accent);
+#ifdef __ANDROID__
+    panel(r, 20, 356, 250, 29, false, p);
+    centeredText(r, 145, 359, "SAMPLE FOLDER", p.label);
+#endif
   } else {
     panel(r, 20, 78, 600, 104, false, p);
     text(r, 32, 85, "TRACK PLAYER", p.label);
@@ -1422,7 +1450,13 @@ void draw(App& app) {
     }
   }
 
-  if (!app.touchUi || app.page != 0) text(r, 24, 359, app.status, p.accent);
+  if (!app.touchUi || app.page != 0) {
+#ifdef __ANDROID__
+    if (!app.assignMode && app.page == 1) text(r, 280, 359, app.status.substr(0, 22), p.accent);
+    else
+#endif
+      text(r, 24, 359, app.status, p.accent);
+  }
   if (app.pickerOpen) {
     rect(r, 70, 76, 500, 280, p.edge);
     rect(r, 74, 80, 492, 272, p.inset);
@@ -1435,9 +1469,15 @@ void draw(App& app) {
       const std::string name = std::filesystem::u8path(app.pickerFiles[index]).filename().u8string();
       text(r, 94, 105 + row * 22, name.substr(0, 54), p.accent);
     }
-    centeredText(r, 320, 336, app.pickerTarget == 1 ?
-                 (app.touchUi ? "TAP PREVIEW / AGAIN LOAD" : "UP/DOWN PREVIEW  A LOAD  B CANCEL") :
-                 "UP/DOWN SELECT  A LOAD  B CANCEL", p.label);
+#ifdef __ANDROID__
+    if (app.pickerTarget == 1) {
+      panel(r, 150, 326, 340, 24, false, p);
+      centeredText(r, 320, 326, "BROWSE DEVICE FILES", p.label);
+    } else
+#endif
+      centeredText(r, 320, 336, app.pickerTarget == 1 ?
+                   (app.touchUi ? "TAP PREVIEW / AGAIN LOAD" : "UP/DOWN PREVIEW  A LOAD  B CANCEL") :
+                   "UP/DOWN SELECT  A LOAD  B CANCEL", p.label);
   }
   if (app.touchUi) {
     for (int i = 0; i < triggerCount; ++i) {
@@ -1535,6 +1575,14 @@ void action(App& app, int button, bool down, unsigned source) {
     return;
   }
   if (down && app.selectSources) app.selectUsed = true;
+#ifdef __ANDROID__
+  if (down && app.pickerOpen && app.pickerTarget == 1 && button == SDL_CONTROLLER_BUTTON_X) {
+    stopPreview(app);
+    app.pickerPreviewed = false;
+    callAndroidPicker(app, "openSamplePicker", app.pickerPad);
+    return;
+  }
+#endif
   if (button == SDL_CONTROLLER_BUTTON_A) {
     if (down) {
       app.editUsed = app.heldButtons[SDL_CONTROLLER_BUTTON_DPAD_UP] ||
@@ -1725,6 +1773,12 @@ void portraitPointerDown(App& app, Pointer& pointer, unsigned source, float x, f
       }
     }
   } else if (app.page == 1) {
+#ifdef __ANDROID__
+    if (inside(x, y, 20, 904, w - 40, 60)) {
+      callAndroidPicker(app, "openSampleFolderPicker");
+      return;
+    }
+#endif
     if (inside(x, y, 20, 174, w - 40, 145)) {
       app.selection = pointer.control = 9;
     } else if (inside(x, y, 20, 337, w - 40, 230)) {
@@ -1804,6 +1858,16 @@ void pointerDown(App& app, bool mouse, SDL_TouchID device, SDL_FingerID finger, 
   const unsigned source = 1u << (slot + 2);
 
   if (app.pickerOpen) {
+#ifdef __ANDROID__
+    if (app.pickerTarget == 1 &&
+        ((app.portraitUi && inside(x, y, 28, 700, app.logicalWidth - 56, 44)) ||
+         (!app.portraitUi && inside(x, y, 150, 326, 340, 24)))) {
+      stopPreview(app);
+      app.pickerPreviewed = false;
+      callAndroidPicker(app, "openSamplePicker", app.pickerPad);
+      return;
+    }
+#endif
     if (app.portraitUi && inside(x, y, 28, 274, app.logicalWidth - 56, 420)) {
       const int row = static_cast<int>((y - 274) / 42);
       const int index = app.pickerOffset + row;
@@ -1827,6 +1891,13 @@ void pointerDown(App& app, bool mouse, SDL_TouchID device, SDL_FingerID finger, 
     portraitPointerDown(app, pointer, source, x, y);
     return;
   }
+
+#ifdef __ANDROID__
+  if (!app.assignMode && app.page == 1 && inside(x, y, 20, 356, 250, 29)) {
+    callAndroidPicker(app, "openSampleFolderPicker");
+    return;
+  }
+#endif
 
   if (app.touchUi && app.logicalWidth >= 800) {
     for (int i = 0; i < triggerCount; ++i) {
@@ -2062,6 +2133,11 @@ extern "C" JNIEXPORT void JNICALL
 Java_org_libsdl_app_SirenActivity_nativeAudioFileError(JNIEnv* env, jclass, jstring message) {
   pushAndroidPickerEvent(androidAudioError, env, message);
 }
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_libsdl_app_SirenActivity_nativeSampleFileSelected(JNIEnv* env, jclass, jstring path, jint pad) {
+  pushAndroidPickerEvent(androidSampleSelected, env, path, pad);
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -2082,9 +2158,14 @@ int main(int argc, char** argv) {
 #ifdef __ANDROID__
   SDL_SetHint(SDL_HINT_ORIENTATIONS, "Portrait PortraitUpsideDown LandscapeLeft LandscapeRight");
 #endif
+  Uint32 windowFlags = (app.touchUi || std::getenv("DUBSIREN_HANDHELD")) ?
+                       SDL_WINDOW_FULLSCREEN_DESKTOP : SDL_WINDOW_RESIZABLE;
+#ifdef __ANDROID__
+  // SDL otherwise locks a fullscreen window to its initial orientation.
+  windowFlags |= SDL_WINDOW_RESIZABLE;
+#endif
   app.window = SDL_CreateWindow("ChooChoo Dub Siren", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                width, height, (app.touchUi || std::getenv("DUBSIREN_HANDHELD")) ?
-                                SDL_WINDOW_FULLSCREEN_DESKTOP : SDL_WINDOW_RESIZABLE);
+                                width, height, windowFlags);
   if (app.window) app.renderer = SDL_CreateRenderer(app.window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
   if (app.window && !app.renderer) app.renderer = SDL_CreateRenderer(app.window, -1, SDL_RENDERER_SOFTWARE);
   if (!app.renderer) { std::fprintf(stderr, "Video initialization failed: %s\n", SDL_GetError()); SDL_Quit(); return 1; }
@@ -2118,9 +2199,18 @@ int main(int argc, char** argv) {
       if (event.type == SDL_QUIT) app.running = false;
 #ifdef __ANDROID__
       else if (event.type == SDL_USEREVENT &&
-               (event.user.code == androidAudioSelected || event.user.code == androidAudioError)) {
+               (event.user.code == androidAudioSelected || event.user.code == androidAudioError ||
+                event.user.code == androidSampleSelected)) {
         std::unique_ptr<std::string> payload(static_cast<std::string*>(event.user.data1));
         if (event.user.code == androidAudioSelected) loadTrack(app, *payload);
+        else if (event.user.code == androidSampleSelected) {
+          const intptr_t pad = reinterpret_cast<intptr_t>(event.user.data2);
+          if (pad >= 0 && pad < 4) {
+            app.pickerOpen = false;
+            stopPreview(app);
+            loadPad(app, static_cast<int>(pad), *payload);
+          } else app.status = "INVALID SAMPLE PAD";
+        }
         else app.status = *payload;
       }
 #endif

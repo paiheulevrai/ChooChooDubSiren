@@ -11,8 +11,8 @@ android {
         applicationId 'com.paiheulevrai.choochoodubsiren'
         minSdk 26
         targetSdk 34
-        versionCode 200
-        versionName '0.2.0-android-preview'
+        versionCode 300
+        versionName '0.3.0-android-preview'
         externalNativeBuild {
             ndkBuild {
                 arguments 'APP_PLATFORM=android-26'
