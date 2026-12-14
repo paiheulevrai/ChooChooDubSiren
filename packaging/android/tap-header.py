@@ -20,7 +20,7 @@ elif target == "pad":
     pad_width = (logical_width - 688) // 2
     logical_x, logical_y = 650 + pad_width // 2, 157
 else:
-    logical_x, logical_y = {"instrument": 95, "common": 253, "sticks": 411}[target], 46
+    logical_x, logical_y = {"instrument": 77, "common": 195, "sticks": 313}[target], 46
 scale = min(width / logical_width, height / 480)
 x = round((width - logical_width * scale) / 2 + logical_x * scale)
 y = round((height - 480 * scale) / 2 + logical_y * scale)
