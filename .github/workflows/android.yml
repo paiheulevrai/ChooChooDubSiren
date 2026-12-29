@@ -47,6 +47,7 @@ jobs:
           cp packaging/android/Application.mk "$project/app/jni/Application.mk"
           cp packaging/android/build.gradle "$project/app/build.gradle"
           cp packaging/android/AndroidManifest.xml "$project/app/src/main/AndroidManifest.xml"
+          cp -R packaging/android/res/. "$project/app/src/main/res/"
           mkdir -p "$project/app/src/main/java/org/libsdl/app"
           cp packaging/android/SirenActivity.java "$project/app/src/main/java/org/libsdl/app/"
           mkdir -p "$project/app/src/main/assets"
